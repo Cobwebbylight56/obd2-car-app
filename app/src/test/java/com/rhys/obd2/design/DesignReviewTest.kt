@@ -34,7 +34,7 @@ import java.io.File
  */
 @RunWith(AndroidJUnit4::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [34], qualifiers = "w411dp-h2400dp-xhdpi")
+@Config(sdk = [34], qualifiers = "w411dp-h4000dp-xhdpi")
 class DesignReviewTest {
 
     /*
@@ -87,7 +87,7 @@ class DesignReviewTest {
         // A capture bounded by the screen produces a partial picture that still looks like
         // a complete one, which is worse than no picture. If the tallest entry ever comes
         // within reach of the virtual screen height, the review stops being trustworthy.
-        val screenHeightDp = 2400
+        val screenHeightDp = 4000
         val root = File("../design/screenshots")
         val tallest = root.walkTopDown()
             .filter { it.isFile && it.extension == "png" }
