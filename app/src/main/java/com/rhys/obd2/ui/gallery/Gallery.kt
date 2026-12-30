@@ -30,7 +30,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.rhys.obd2.data.BatteryState
+import com.rhys.obd2.data.BatteryTest
+import com.rhys.obd2.data.LinkState
+import com.rhys.obd2.data.ScanState
 import com.rhys.obd2.data.UnitSystem
+import com.rhys.obd2.obd.CarModule
+import com.rhys.obd2.obd.ModuleAddress
+import com.rhys.obd2.obd.ModuleDtc
 import com.rhys.obd2.ui.components.EmptyState
 import com.rhys.obd2.ui.components.ExplainerCard
 import com.rhys.obd2.ui.components.Gauge
@@ -41,7 +48,11 @@ import com.rhys.obd2.ui.components.SectionCard
 import com.rhys.obd2.ui.components.Sparkline
 import com.rhys.obd2.ui.components.StatusPill
 import com.rhys.obd2.ui.components.TappableRow
+import com.rhys.obd2.ui.screens.BatteryTestCard
+import com.rhys.obd2.ui.screens.ControlUnitsCard
+import com.rhys.obd2.ui.screens.LinkStatusCard
 import com.rhys.obd2.ui.screens.OdometerHeader
+import com.rhys.obd2.ui.screens.ParkingBrakeCard
 import com.rhys.obd2.ui.theme.MonoBody
 import com.rhys.obd2.ui.theme.NumericLarge
 import com.rhys.obd2.ui.theme.NumericMedium
@@ -102,6 +113,7 @@ object Gallery {
         readouts()
         structure()
         actionRows()
+        service()
         emptyStates()
     }
 
@@ -615,6 +627,57 @@ object Gallery {
                             }
                         }
                     }
+                }
+            }
+        )
+    }
+
+    private fun MutableList<GalleryEntry>.service() {
+        val abs = CarModule(
+            ModuleAddress(0x760, 0x768, false), "ABS", "1K0614517", faultsRead = true,
+            faults = listOf(
+                ModuleDtc("C0035-11", failingNow = true, warningLamp = true),
+                ModuleDtc("C0040-00", failingNow = false, warningLamp = false),
+            ),
+        )
+        val quiet = CarModule(ModuleAddress(0x752, 0x75A, false), null, "3C0907801", faultsRead = true)
+        val refused = CarModule(ModuleAddress(0x737, 0x73F, false), "AIRBAG")
+
+        add(
+            GalleryEntry(group = "Service", name = "battery-test", notes = "Before, waiting for the driver, and done.") {
+                Column(verticalArrangement = Arrangement.spacedBy(Space.md)) {
+                    BatteryTestCard(BatteryState(), true, {}, {})
+                    BatteryTestCard(BatteryState(true, BatteryTest.Stage.START_ENGINE, 12.4), false, {}, {})
+                    BatteryTestCard(
+                        BatteryState(
+                            stage = BatteryTest.Stage.DONE, volts = 14.2,
+                            findings = listOf(
+                                BatteryTest.Finding("Resting", 12.4, BatteryTest.Verdict.FAIR, "Partly charged."),
+                                BatteryTest.Finding("Starting", 8.1, BatteryTest.Verdict.POOR, "Dropped a long way."),
+                                BatteryTest.Finding("Charging", 14.2, BatteryTest.Verdict.GOOD, "The alternator is charging normally."),
+                            ),
+                        ),
+                        true, {}, {},
+                    )
+                }
+            }
+        )
+        add(
+            GalleryEntry(group = "Service", name = "control-units", notes = "Running, refused, and finished with a unit that wouldn't say.") {
+                Column(verticalArrangement = Arrangement.spacedBy(Space.md)) {
+                    ControlUnitsCard(ScanState(true, "Looking for control units, 2 found", 0.4f), false, {}, {}, {})
+                    ControlUnitsCard(ScanState(problem = "Switch the engine off, leave the ignition on, then try again."), true, {}, {}, {})
+                    ControlUnitsCard(ScanState(modules = listOf(quiet, abs, refused), finishedAt = 1L), true, {}, {}, {})
+                }
+            }
+        )
+        add(GalleryEntry(group = "Service", name = "parking-brake") { ParkingBrakeCard() })
+        add(
+            GalleryEntry(group = "Service", name = "connection-states", notes = "Every state the driver can be left looking at.") {
+                Column(verticalArrangement = Arrangement.spacedBy(Space.md)) {
+                    LinkStatusCard(LinkState.Recovering(3, "Reopening the connection")) {}
+                    LinkStatusCard(LinkState.Waiting(1_700_000_000_000)) {}
+                    LinkStatusCard(LinkState.Lost("The Bluetooth connection dropped.", 0L)) {}
                 }
             }
         )

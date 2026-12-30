@@ -1,11 +1,15 @@
 package com.rhys.obd2.elm
 
 import android.util.Log
+import com.rhys.obd2.obd.ModuleAddress
+import com.rhys.obd2.obd.ModuleSearch
+import com.rhys.obd2.obd.Uds
 import com.rhys.obd2.transport.ObdConnectionException
 import com.rhys.obd2.transport.ObdTransport
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
@@ -15,7 +19,9 @@ import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** Why a request didn't produce usable data. */
 enum class ObdError {
@@ -84,7 +90,25 @@ class Elm327(
 
     private val commandLock = Mutex()
     private val buffer = StringBuilder()
+    @Volatile
     private var pending: CompletableDeferred<String>? = null
+
+    /**
+     * Set when a command was abandoned, because its reply may still be on the way.
+     *
+     * Without this the late reply is taken as the answer to the next command, that one's to
+     * the one after, and the app stays a step behind for good: every request fails while
+     * the adapter is working perfectly.
+     */
+    private var outOfStep = false
+
+    /**
+     * The protocol that reached this car, or 0 for automatic.
+     *
+     * Remembered because on a car found only by the manual walk, going back to automatic
+     * loses it, and that is exactly the car automatic detection failed on.
+     */
+    private var workingProtocol = "0"
     private var collectorJob: Job? = null
 
     private val _wire = MutableSharedFlow<WireLine>(
@@ -171,6 +195,7 @@ class Elm327(
         if (!transport.isConnected) throw ObdConnectionException("Adapter is not connected")
 
         return commandLock.withLock {
+            if (outOfStep) getBackInStep()
             // Anything still buffered belongs to a previous, abandoned command.
             synchronized(buffer) { buffer.setLength(0) }
 
@@ -183,12 +208,42 @@ class Elm327(
                 withTimeout(timeoutMs) { ack.await() }
             } catch (e: TimeoutCancellationException) {
                 Log.w(TAG, "Timeout waiting for response to '$command'")
+                outOfStep = true
                 throw ObdTimeoutException(command)
             } finally {
                 pending = null
             }
         }
     }
+
+    /**
+     * Interrupts whatever the adapter is still doing and waits for it to go quiet.
+     *
+     * Any character stops an ELM327 mid-request. ATI is used because it changes nothing and
+     * never reaches the car; a bare return would repeat the last command, which must not
+     * happen when that command was one that cleared something.
+     */
+    private suspend fun getBackInStep() {
+        transport.write("ATI\r")
+        var prompts = 0
+        for (i in 0 until MAX_LATE_REPLIES) {
+            val late = CompletableDeferred<String>()
+            pending = late
+            val wait = if (prompts == 0) FIRST_LATE_REPLY_MS else QUIET_MS
+            withTimeoutOrNull(wait) { late.await() } ?: break
+            prompts++
+        }
+        pending = null
+        // Nothing at all came back, so stay suspicious and try again next time.
+        outOfStep = prompts == 0
+    }
+
+    /** Puts the car's own protocol back and checks it answers. False when it doesn't. */
+    suspend fun reselectProtocol(): Boolean = runCatching {
+        command("ATSP$workingProtocol")
+        val reply = command("0100", PROTOCOL_TIMEOUT_MS)
+        respondedToProbe(reply, detectError(reply))
+    }.getOrDefault(false)
 
     /**
      * Brings the adapter up and gets it onto the vehicle bus.
@@ -221,6 +276,7 @@ class Elm327(
         }
 
         onProgress("Detecting protocol")
+        workingProtocol = "0"
         runCatching { command("ATSP0") }
 
         // 0100 is the standard "is anyone there" request. Under ATSP0 this is what actually
@@ -263,6 +319,7 @@ class Elm327(
                     // Make the working protocol stick for the rest of the session, so no
                     // later request re-runs the search.
                     runCatching { command("ATSP${candidate.code}") }
+                    workingProtocol = candidate.code
                     Log.i(TAG, "Protocol found by walking: ${candidate.label}")
                     break
                 }
@@ -383,6 +440,121 @@ class Elm327(
         return ObdResult(raw = raw, data = bytes)
     }
 
+    /**
+     * The same question, keeping every control unit's answer.
+     *
+     * For the handful of questions where one reply is not enough: which readings the car
+     * has, and whether anything is lighting the engine lamp. Null when nobody answered.
+     */
+    suspend fun obdFromEveryUnit(mode: Int, pid: Int): List<IntArray>? {
+        val result = obd(mode, pid, timeoutMs = SLOW_TIMEOUT_MS)
+        if (!result.isSuccess) return null
+        return ObdParser.parsePerEcu(result.raw, mode, pid).ifEmpty { listOf(result.data) }
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Control units other than the engine's
+    // -----------------------------------------------------------------------------------
+
+    /**
+     * Runs [block] with the adapter set up to address control units one at a time.
+     *
+     * Everything that makes ordinary readings work is changed in here (who requests go to,
+     * who replies are accepted from, whether senders are shown), and leaving any of it
+     * changed would quietly break every gauge. So the way out is a full reset and
+     * reconnection to the bus, whether the block finished, failed or was cancelled.
+     *
+     * The caller must hold the adapter for the whole call.
+     */
+    suspend fun <T> withModules(block: suspend (ModuleLink) -> T): T {
+        val number = command("ATDPN").filter { it.isLetterOrDigit() }.takeLast(1)
+        val extended = when (number) {
+            "6", "8" -> false
+            "7", "9" -> true
+            else -> throw ModuleAccessException(
+                "This car's wiring is older than the kind that lets control units be asked one at a time.",
+            )
+        }
+        try {
+            setting("ATH1")
+            setting("ATS0")
+            setting("ATAT0")
+            if (extended) {
+                setting("ATCP18")
+                setting("ATCF18DAF100")
+                setting("ATCM1FFFFF00")
+            } else {
+                setting("ATCF700")
+                setting("ATCM700")
+            }
+            return block(ModuleLink(extended))
+        } finally {
+            withContext(NonCancellable) {
+                if (transport.isConnected) runCatching { initialise() }
+            }
+        }
+    }
+
+    private suspend fun setting(command: String) {
+        if (command(command).contains("?")) {
+            throw ModuleAccessException(
+                "This adapter doesn't support asking control units one at a time ($command). " +
+                    "Many cheap copies leave it out.",
+            )
+        }
+    }
+
+    /** One control unit at a time. Only handed out by [withModules]. */
+    inner class ModuleLink internal constructor(val extended: Boolean) {
+
+        private val idDigits = if (extended) 8 else 3
+        private var current: ModuleAddress? = null
+
+        /** Where a unit replies from, or null when nothing is listening on [request]. */
+        suspend fun find(request: Int): ModuleAddress? {
+            if (current != null || !searching) {
+                setting("ATST19")
+                searching = true
+                current = null
+            }
+            aim(request)
+            val reply = send(Uds.TESTER_PRESENT)
+                .firstOrNull { it.answers(0x3E) && it.from != request } ?: return null
+            if (extended && reply.from != ModuleSearch.extendedResponse(request)) return null
+            return ModuleAddress(request, reply.from, extended)
+        }
+
+        private var searching = false
+
+        /** Asks one unit one question. Null when it did not answer. */
+        suspend fun ask(address: ModuleAddress, request: String): Uds.Message? {
+            if (current != address) {
+                aim(address.request)
+                // Long replies stop after the first line until they are told to carry on, and
+                // that has to come from us and be addressed to this unit.
+                setting("ATFCSH" + address.request.toString(16).uppercase())
+                setting("ATFCSD300000")
+                setting("ATFCSM1")
+                setting("ATST96")
+                current = address
+                searching = false
+            }
+            val service = request.take(2).toInt(16)
+            return Uds.answerTo(service, send(request).filter { it.from == address.response })
+        }
+
+        private suspend fun aim(request: Int) {
+            val id = request.toString(16).uppercase()
+            setting("ATSH" + if (extended) id.takeLast(6) else id.padStart(3, '0'))
+        }
+
+        private suspend fun send(request: String): List<Uds.Message> {
+            val raw = command(request, SLOW_TIMEOUT_MS)
+            if (detectError(raw) != null) return emptyList()
+            return Uds.reassemble(raw, idDigits)
+        }
+    }
+
     /** Recognises the ELM327's plain-English failure strings. */
     private fun detectError(raw: String): ObdError? {
         val upper = raw.uppercase()
@@ -418,6 +590,9 @@ class Elm327(
         const val RESET_TIMEOUT_MS = 10_000L
         const val PROTOCOL_TIMEOUT_MS = 20_000L
         const val SLOW_TIMEOUT_MS = 12_000L
+        private const val FIRST_LATE_REPLY_MS = 1_500L
+        private const val QUIET_MS = 250L
+        private const val MAX_LATE_REPLIES = 5
 
         /**
          * How many times to ask under automatic detection before walking by hand.
@@ -472,3 +647,6 @@ class Elm327(
 
 class ObdTimeoutException(command: String) :
     Exception("The adapter didn't respond to '$command' in time")
+
+/** Asking control units individually isn't possible, for a reason worth showing. */
+class ModuleAccessException(message: String) : Exception(message)

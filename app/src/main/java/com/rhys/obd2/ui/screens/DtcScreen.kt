@@ -71,6 +71,7 @@ fun DtcScreen(viewModel: ObdViewModel, onLookup: () -> Unit) {
     val frame by viewModel.freezeFrame.collectAsState()
     val busy by viewModel.busy.collectAsState()
     val units by viewModel.settings.units.collectAsState()
+    val readFailed by viewModel.codeReadFailed.collectAsState()
 
     var confirmClear by remember { mutableStateOf(false) }
     val context = LocalContext.current
@@ -85,7 +86,11 @@ fun DtcScreen(viewModel: ObdViewModel, onLookup: () -> Unit) {
         item {
             ScreenHeader(
                 title = "Fault codes",
-                subtitle = snapshot?.let { "${it.total} code${if (it.total == 1) "" else "s"} found" },
+                subtitle = snapshot?.let { found ->
+                    val expected = found.all.count { viewModel.modificationExplaining(it.code) != null }
+                    "${found.total} code${if (found.total == 1) "" else "s"} found" +
+                        if (expected > 0) ", $expected expected on this car" else ""
+                },
             ) {
                 if (busy != null) {
                     CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
@@ -168,6 +173,17 @@ fun DtcScreen(viewModel: ObdViewModel, onLookup: () -> Unit) {
             }
         }
 
+        if (readFailed) {
+            item {
+                ExplainerCard(
+                    tone = Tone.WARNING,
+                    text = "The car didn't answer the last time the codes were read" +
+                        if (snapshot == null) ", so there may be faults that aren't shown. Try again."
+                        else ". What's below is from the time before. Try again.",
+                )
+            }
+        }
+
         val current = snapshot
         if (current == null) {
             item {
@@ -218,7 +234,10 @@ fun DtcScreen(viewModel: ObdViewModel, onLookup: () -> Unit) {
                         }
                     }
                     // Sorted worst-first so the code that matters is the one you see.
-                    for (dtc in codes.sortedBy { it.severity.ordinal }) {
+                    // Anything a declared modification accounts for goes last, whatever it is.
+                    for (dtc in codes.sortedWith(
+                        compareBy({ viewModel.modificationExplaining(it.code) != null }, { it.severity.ordinal }),
+                    )) {
                         item(key = "${status.name}-${dtc.code}") { DtcCard(dtc, viewModel) }
                     }
                 }
@@ -249,7 +268,8 @@ private fun DtcCard(dtc: Dtc, viewModel: ObdViewModel) {
     // listed — hiding it would leave the owner unable to tell "expected" from "the app
     // stopped looking" — but it drops to neutral and says which change explains it, so it
     // does not sit at the top of the list in red for the rest of the car's life.
-    val explained = remember(dtc.code, viewModel.currentVehicle.value?.key) {
+    val vehicle by viewModel.currentVehicle.collectAsState()
+    val explained = remember(dtc.code, vehicle?.key, vehicle?.modifications) {
         viewModel.modificationExplaining(dtc.code)
     }
     val tone = if (explained != null) Tone.NEUTRAL else severityTone(dtc.severity)
@@ -292,9 +312,9 @@ private fun DtcCard(dtc: Dtc, viewModel: ObdViewModel) {
                 Spacer(Modifier.height(8.dp))
                 ExplainerCard(
                     tone = Tone.NEUTRAL,
-                    text = "Expected on this car — $it. This code will set and stay set for " +
-                        "as long as that is the case, and is not evidence of a fault. It " +
-                        "will still fail an MOT emissions test.",
+                    text = "Expected on this car: $it. That change is known to set this code, so " +
+                        "it isn't treated as a new fault. If it keeps the engine light on, " +
+                        "the car can still fail its MOT.",
                 )
             }
 

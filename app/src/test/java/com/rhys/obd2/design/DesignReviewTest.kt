@@ -127,7 +127,7 @@ class DesignReviewTest {
     fun `every component group is represented`() {
         // A cheap guard against the harness quietly falling behind the app: if a group
         // empties out, someone has deleted entries rather than updating them.
-        val expected = setOf("Foundations", "Status", "Containers", "Readouts", "Structure", "Empty states")
+        val expected = setOf("Foundations", "Status", "Containers", "Readouts", "Structure", "Service", "Empty states")
         val actual = Gallery.groups.toSet()
         check(actual == expected) { "Gallery groups drifted. Expected $expected, found $actual" }
     }

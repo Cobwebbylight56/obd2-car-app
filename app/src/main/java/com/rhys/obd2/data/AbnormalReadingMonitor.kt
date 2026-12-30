@@ -76,6 +76,9 @@ data class EngineContext(
     val map: Double? = null,
     val throttle: Double? = null,
     val runMinutes: Double? = null,
+    val topSpeed: Double? = null,
+    /** True for a diesel, false for a petrol, null until the car has said. */
+    val diesel: Boolean? = null,
 ) {
     val running: Boolean get() = (rpm ?: 0.0) > 400
     val warm: Boolean get() = (coolant ?: -100.0) > 70
@@ -84,12 +87,27 @@ data class EngineContext(
     val underLoad: Boolean get() = (load ?: 0.0) > 55 || (throttle ?: 0.0) > 40
 
     /**
-     * How long the engine has plausibly had to warm up.
-     *
-     * Used to avoid calling a cold engine faulty. A thermostat rule that fires two minutes
-     * after a cold start on a winter morning is a rule nobody will trust by March.
+     * Minutes the engine has actually been *running* since the app connected, and whether
+     * the car has been driven in that time. A diesel left idling on a cold morning may never
+     * reach temperature with nothing wrong with it, so both are needed before a cool engine
+     * is suspicious.
      */
-    val hadTimeToWarm: Boolean get() = (runMinutes ?: 0.0) > 12
+    val hadTimeToWarm: Boolean get() = driven && (runMinutes ?: 0.0) > 15
+    val driven: Boolean get() = (topSpeed ?: 0.0) > 40
+    val stationary: Boolean get() = (speed ?: 1.0) <= 0.0
+}
+
+/**
+ * What a rule concluded.
+ *
+ * [NotNow] is the important one. A rule that can't judge (engine off, still cold) is not the
+ * same as a rule that is satisfied, and treating them alike meant switching the engine off
+ * recorded a dead alternator as "back to normal".
+ */
+sealed interface Judgement {
+    data object Fine : Judgement
+    data object NotNow : Judgement
+    data class Wrong(val reading: Abnormality) : Judgement
 }
 
 /**
@@ -119,33 +137,80 @@ data class EngineContext(
  * A fault has to persist for [CONFIRM_READS] readings before it is raised, and has to come
  * good for [CLEAR_READS] before it is called cleared.
  */
-class AbnormalReadingMonitor {
+class AbnormalReadingMonitor(private val clock: () -> Long = System::currentTimeMillis) {
 
     private val tracked = mutableMapOf<Int, Abnormality>()
     private val pendingRaise = mutableMapOf<Int, Int>()
     private val pendingClear = mutableMapOf<Int, Int>()
     private var context = EngineContext()
     private var modifications = VehicleModifications()
-    private var startedAt = System.currentTimeMillis()
+    private var runningMs = 0L
+    private var lastRpmAt = 0L
+    private val judged = mutableSetOf<Int>()
+
+    /**
+     * How many different readings have really been checked.
+     *
+     * "Nothing unusual" means very little if only two things were looked at, so the screen
+     * says how many.
+     */
+    val checkedCount: Int @Synchronized get() = judged.size
 
     /** Everything seen this session, still-active first and most serious first. */
     val findings: List<Abnormality>
-        get() = tracked.values.sortedWith(
+        @Synchronized get() = tracked.values.sortedWith(
             compareByDescending<Abnormality> { it.active }
                 .thenByDescending { it.severity.rank }
                 .thenByDescending { it.lastSeen }
         )
 
+    @Synchronized
     fun reset() {
         tracked.clear()
         pendingRaise.clear()
         pendingClear.clear()
+        judged.clear()
         context = EngineContext()
-        startedAt = System.currentTimeMillis()
+        runningMs = 0L
+        lastRpmAt = 0L
     }
 
+    /**
+     * Applies the owner's list, including to anything already flagged.
+     *
+     * Both ways round: declaring the EGR blanked settles an EGR reading already on screen,
+     * and undeclaring it makes that same reading count again.
+     */
+    @Synchronized
     fun setModifications(mods: VehicleModifications) {
         modifications = mods
+        tracked.keys.toList().forEach { pid ->
+            val found = tracked.getValue(pid)
+            when (val again = judge(pid, found.value)) {
+                is Judgement.Wrong -> tracked[pid] = found.copy(
+                    severity = again.reading.severity,
+                    message = again.reading.message,
+                    explainedBy = again.reading.explainedBy,
+                )
+                else -> Unit
+            }
+        }
+    }
+
+    /** Petrol or diesel, from the car's own answer. Some rules only make sense on one. */
+    @Synchronized
+    fun setDiesel(diesel: Boolean) {
+        context = context.copy(diesel = diesel)
+        if (diesel) forget(PID_MAP)
+    }
+
+    /** Drops a reading the car turned out not to have, so it can't sit there as a fault. */
+    @Synchronized
+    fun forget(pid: Int) {
+        tracked.remove(pid)
+        pendingRaise.remove(pid)
+        pendingClear.remove(pid)
+        judged.remove(pid)
     }
 
     /**
@@ -155,15 +220,20 @@ class AbnormalReadingMonitor {
      * the four-hundredth reading of a fault already raised. Something comes back only when
      * the state genuinely changed: a fault confirmed, or a fault cleared.
      */
+    @Synchronized
     fun observe(pid: Int, value: Double): Abnormality? {
         remember(pid, value)
 
-        val judgement = judge(pid, value)
-
-        if (judgement == null) {
-            pendingRaise.remove(pid)
-            return handleGoodReading(pid)
+        val judgement = when (val result = judge(pid, value)) {
+            Judgement.NotNow -> return null
+            Judgement.Fine -> {
+                pendingRaise.remove(pid)
+                if (pid in RULED) judged += pid
+                return handleGoodReading(pid)
+            }
+            is Judgement.Wrong -> result.reading
         }
+        judged += pid
 
         pendingClear.remove(pid)
         val existing = tracked[pid]
@@ -180,7 +250,8 @@ class AbnormalReadingMonitor {
                 severity = maxOf(existing.severity, judgement.severity),
                 message = if (worse) judgement.message else existing.message,
                 expected = judgement.expected,
-                lastSeen = System.currentTimeMillis(),
+                explainedBy = judgement.explainedBy,
+                lastSeen = clock(),
                 occurrences = existing.occurrences + 1,
                 corroboration = judgement.corroboration,
             )
@@ -196,7 +267,8 @@ class AbnormalReadingMonitor {
         // flickering in and out of range reads as one intermittent problem.
         val previous = tracked[pid]
         val raised = judgement.copy(
-            firstSeen = previous?.firstSeen ?: System.currentTimeMillis(),
+            firstSeen = previous?.firstSeen ?: clock(),
+            lastSeen = clock(),
             occurrences = (previous?.occurrences ?: 0) + 1,
             active = true,
         )
@@ -214,37 +286,51 @@ class AbnormalReadingMonitor {
         if (clear < CLEAR_READS) return null
         pendingClear.remove(pid)
 
-        val cleared = existing.copy(active = false, lastSeen = System.currentTimeMillis())
+        val cleared = existing.copy(active = false, lastSeen = clock())
         tracked[pid] = cleared
         return cleared
     }
 
     private fun remember(pid: Int, value: Double) {
-        val minutes = (System.currentTimeMillis() - startedAt) / 60_000.0
+        if (pid == PID_RPM) {
+            // Time spent running, not time spent plugged in. A gap is not counted as either.
+            val now = clock()
+            val gap = now - lastRpmAt
+            if (value > 400 && lastRpmAt != 0L && gap in 1..MAX_GAP_MS) runningMs += gap
+            lastRpmAt = now
+        }
         context = when (pid) {
             PID_RPM -> context.copy(rpm = value)
             PID_COOLANT -> context.copy(coolant = value)
-            PID_SPEED -> context.copy(speed = value)
+            PID_SPEED -> context.copy(speed = value, topSpeed = maxOf(context.topSpeed ?: 0.0, value))
             PID_LOAD -> context.copy(load = value)
             PID_INTAKE_AIR -> context.copy(intakeAir = value)
             PID_AMBIENT -> context.copy(ambient = value)
             PID_MAP -> context.copy(map = value)
             PID_THROTTLE -> context.copy(throttle = value)
             else -> context
-        }.copy(runMinutes = minutes)
+        }.copy(runMinutes = runningMs / 60_000.0)
     }
 
     // -----------------------------------------------------------------------------------
     // The rules
     // -----------------------------------------------------------------------------------
 
-    private fun judge(pid: Int, value: Double): Abnormality? {
-        val raw = rule(pid, value) ?: return null
+    private fun judge(pid: Int, value: Double): Judgement {
+        val raw = when (val result = rule(pid, value)) {
+            is Judgement.Wrong -> result.reading
+            else -> return result
+        }
+
+        // Nothing serious is ever explained away. Boiling is boiling, whoever fitted the
+        // thermostat, and the cost of a false "expected" here is an engine.
+        if (raw.severity == AbnormalSeverity.SERIOUS) return Judgement.Wrong(raw)
 
         // A declared modification does not silence the reading, it re-labels it. The number
         // is still shown and still recorded; what changes is whether it counts as a fault.
-        val explanation = modifications.explains(pid)
-        return if (explanation != null) {
+        val high = raw.expected?.high?.let { value > it } ?: false
+        val explanation = modifications.explains(pid, readingHigh = high)
+        return Judgement.Wrong(if (explanation != null) {
             val (mod, component) = explanation
             raw.copy(
                 severity = AbnormalSeverity.WATCH,
@@ -259,10 +345,10 @@ class AbnormalReadingMonitor {
             )
         } else {
             raw
-        }
+        })
     }
 
-    private fun rule(pid: Int, value: Double): Abnormality? = when (pid) {
+    private fun rule(pid: Int, value: Double): Judgement = when (pid) {
 
         PID_COOLANT -> coolant(value)
         PID_OIL_TEMP -> oilTemperature(value)
@@ -274,10 +360,13 @@ class AbnormalReadingMonitor {
         PID_EGR_ERROR -> egrError(value)
         PID_FUEL_PRESSURE -> fuelPressure(value)
         PID_MAP -> manifoldPressure(value)
-        else -> null
+        else -> Judgement.Fine
     }
 
-    private fun coolant(value: Double): Abnormality? = when {
+    /** Reads better at the end of each rule than wrapping every branch. */
+    private fun Abnormality?.orFine(): Judgement = if (this == null) Judgement.Fine else Judgement.Wrong(this)
+
+    private fun coolant(value: Double): Judgement = when {
         value > 115 -> flag(
             PID_COOLANT, "Coolant temperature", value, "°C", AbnormalSeverity.SERIOUS,
             "Well above normal running temperature. Stop and let it cool rather than " +
@@ -301,12 +390,12 @@ class AbnormalReadingMonitor {
             "The engine has been running long enough to be warm and has not got there. " +
                 "Usually a thermostat stuck open. It is not going to break anything today, " +
                 "but the engine wears faster, uses more fuel and never reaches closed loop.",
-            Expectation(82.0, 105.0, "°C", "after about fifteen minutes running"),
+            Expectation(82.0, 105.0, "°C", "after a drive of fifteen minutes or more"),
         )
         else -> null
-    }
+    }.orFine()
 
-    private fun oilTemperature(value: Double): Abnormality? = when {
+    private fun oilTemperature(value: Double): Judgement = when {
         value > 135 -> flag(
             PID_OIL_TEMP, "Oil temperature", value, "°C", AbnormalSeverity.SERIOUS,
             "High enough to thin the oil and accelerate wear. Common after sustained hard " +
@@ -320,11 +409,14 @@ class AbnormalReadingMonitor {
             Expectation(80.0, 120.0, "°C", "once warmed up"),
         )
         else -> null
-    }
+    }.orFine()
 
     // Charging rules only make sense with the engine turning. With the ignition on and the
     // engine off, a perfectly healthy battery reads about 12.4 V and would look like a fault.
-    private fun charging(pid: Int, value: Double): Abnormality? = when {
+    private fun charging(pid: Int, value: Double): Judgement {
+        // Until the engine speed is known there is no telling which rule applies.
+        if (context.rpm == null) return Judgement.NotNow
+        val found = when {
         !context.running -> when {
             value < 11.8 -> flag(
                 pid, "Battery voltage", value, "V", AbnormalSeverity.NOTABLE,
@@ -337,14 +429,14 @@ class AbnormalReadingMonitor {
         value < 12.6 -> flag(
             pid, "Charging voltage", value, "V", AbnormalSeverity.SERIOUS,
             "The alternator does not appear to be charging. Expect the battery to go flat " +
-                "and the car to stop. Check the drive belt and the alternator.",
+                "and the car to stop. Check the drive belt and the alternator." + meterNote(pid),
             Expectation(13.5, 14.8, "V", "with the engine running"),
         )
         value < 13.2 -> flag(
             pid, "Charging voltage", value, "V", AbnormalSeverity.WATCH,
             "Lower than a healthy charging system, which usually sits between 13.5 and " +
                 "14.8 V with the engine running. Worth watching — a diode failing inside an " +
-                "alternator reads exactly like this before it fails altogether.",
+                "alternator reads exactly like this before it fails altogether." + meterNote(pid),
             Expectation(13.5, 14.8, "V", "with the engine running"),
         )
         value > 15.2 -> flag(
@@ -354,10 +446,15 @@ class AbnormalReadingMonitor {
             Expectation(13.5, 14.8, "V", "with the engine running"),
         )
         else -> null
+        }
+        // Engine off and the battery resting normally says nothing about a charging fault
+        // seen while it was running.
+        if (found == null && !context.running) return Judgement.NotNow
+        return found.orFine()
     }
 
-    private fun fuelTrim(pid: Int, value: Double): Abnormality? {
-        if (!context.warm || !context.running) return null
+    private fun fuelTrim(pid: Int, value: Double): Judgement {
+        if (!context.warm || !context.running) return Judgement.NotNow
         val label = trimLabel(pid)
         val expected = Expectation(-10.0, 10.0, "%", "warm and in closed loop")
         return when {
@@ -386,7 +483,7 @@ class AbnormalReadingMonitor {
                 expected,
             )
             else -> null
-        }
+        }.orFine()
     }
 
     /** Whether another reading supports the lean-or-rich story the trim is telling. */
@@ -401,14 +498,17 @@ class AbnormalReadingMonitor {
         }
     }
 
-    private fun engineSpeed(value: Double): Abnormality? = when {
+    private fun engineSpeed(value: Double): Judgement = when {
         value > 6500 -> flag(
             PID_RPM, "Engine speed", value, "rpm", AbnormalSeverity.NOTABLE,
             "Above the usual redline. Often a missed downshift.",
             Expectation(null, 6500.0, "rpm", "at any time"),
         )
         // A hunting or high idle on a warm engine, which is a real symptom and sets no code.
-        context.warm && context.idling && value > 1_100 -> flag(
+        // Only a diesel or petrol sitting still with the pedal up: a driver warming it
+        // through with their foot down is not an idle fault.
+        context.warm && context.stationary && (context.throttle ?: 0.0) < 25 &&
+            value in 1_100.0..2_000.0 -> flag(
             PID_RPM, "Idle speed", value, "rpm", AbnormalSeverity.WATCH,
             "The engine is idling faster than it should once warm. Often an air leak, a " +
                 "sticking idle control valve, or an electrical load the alternator is " +
@@ -416,9 +516,9 @@ class AbnormalReadingMonitor {
             Expectation(600.0, 1_000.0, "rpm", "warm and stationary"),
         )
         else -> null
-    }
+    }.orFine()
 
-    private fun intakeAir(value: Double): Abnormality? {
+    private fun intakeAir(value: Double): Judgement {
         val ambient = context.ambient
         return when {
             value > 90 -> flag(
@@ -445,10 +545,10 @@ class AbnormalReadingMonitor {
                 corroboration = "Outside air is ${"%.0f".format(java.util.Locale.UK, ambient)} °C.",
             )
             else -> null
-        }
+        }.orFine()
     }
 
-    private fun catalyst(pid: Int, value: Double): Abnormality? = when {
+    private fun catalyst(pid: Int, value: Double): Judgement = when {
         value > 900 -> flag(
             pid, "Catalyst temperature", value, "°C", AbnormalSeverity.SERIOUS,
             "Hot enough to damage the catalytic converter. Usually caused by unburnt fuel " +
@@ -456,7 +556,7 @@ class AbnormalReadingMonitor {
             Expectation(300.0, 800.0, "°C", "warm and running"),
         )
         else -> null
-    }
+    }.orFine()
 
     /**
      * EGR error — how far the valve is from where the ECU asked it to be.
@@ -465,7 +565,7 @@ class AbnormalReadingMonitor {
      * said so and [judge] re-labels it. The rule exists for the car that has not been
      * modified, where a large error is a sticking valve worth knowing about early.
      */
-    private fun egrError(value: Double): Abnormality? = when {
+    private fun egrError(value: Double): Judgement = when {
         abs(value) > 50 -> flag(
             PID_EGR_ERROR, "EGR error", value, "%", AbnormalSeverity.NOTABLE,
             "The EGR valve is a long way from the position the ECU asked for. On a diesel " +
@@ -479,9 +579,9 @@ class AbnormalReadingMonitor {
             Expectation(-20.0, 20.0, "%", "warm and running"),
         )
         else -> null
-    }
+    }.orFine()
 
-    private fun fuelPressure(value: Double): Abnormality? = when {
+    private fun fuelPressure(value: Double): Judgement = when {
         context.running && value < 100 -> flag(
             PID_FUEL_PRESSURE, "Fuel rail pressure", value, "kPa", AbnormalSeverity.NOTABLE,
             "Lower than a running engine normally holds. A blocked filter or a tiring pump " +
@@ -489,7 +589,7 @@ class AbnormalReadingMonitor {
             Expectation(200.0, null, "kPa", "with the engine running"),
         )
         else -> null
-    }
+    }.orFine()
 
     /**
      * Manifold pressure at idle, which is a surprisingly good health check.
@@ -498,16 +598,22 @@ class AbnormalReadingMonitor {
      * well below atmospheric. Close to atmospheric at idle means something is letting air in
      * that should not be — a leak, a stuck valve, or a throttle plate not closing.
      */
-    private fun manifoldPressure(value: Double): Abnormality? = when {
-        context.warm && context.idling && value > 60 -> flag(
+    private fun manifoldPressure(value: Double): Judgement = when {
+        // Petrol only, and only once the car has said it is one. A diesel has no throttle to
+        // pull against, so it idles at close to outside pressure with nothing wrong at all.
+        context.diesel == false && context.warm && context.idling && value > 60 -> flag(
             PID_MAP, "Manifold pressure", value, "kPa", AbnormalSeverity.WATCH,
-            "Higher than a healthy engine usually pulls at idle. On a petrol engine that " +
-                "points at an air leak or a throttle not fully closing. On a diesel, which " +
-                "is unthrottled, a high reading at idle is normal and can be ignored.",
+            "Higher than a healthy petrol engine usually pulls at idle. Points at an air " +
+                "leak or a throttle not fully closing.",
             Expectation(20.0, 50.0, "kPa", "warm, stationary, petrol engine"),
         )
         else -> null
-    }
+    }.orFine()
+
+    /** Cheap adapters measure a few tenths out, which matters when the verdict is that fine. */
+    private fun meterNote(pid: Int): String = if (pid != PID_ADAPTER_VOLTAGE) "" else
+        " This was measured by the adapter, which can be a few tenths of a volt out, so " +
+            "confirm it with a multimeter before buying anything."
 
     private fun trimLabel(pid: Int): String = when (pid) {
         PID_STFT_1 -> "Short term fuel trim, bank 1"
@@ -537,11 +643,28 @@ class AbnormalReadingMonitor {
     )
 
     companion object {
+        /** Longest gap between engine speed readings still counted as running time. */
+        private const val MAX_GAP_MS = 30_000L
+
         /** Consecutive bad readings before a fault is raised, so noise never sets one off. */
         const val CONFIRM_READS = 3
 
         /** Consecutive good readings before a raised fault is called cleared. */
         const val CLEAR_READS = 8
+
+        /**
+         * Every reading that has a rule, in the order worth checking them.
+         *
+         * The dashboard only asks for what is pinned to it, so most of these would never be
+         * read at all. The polling loop works through this list one at a time alongside.
+         */
+        val RULED: List<Int> by lazy {
+            listOf(
+                PID_COOLANT, PID_LTFT_1, PID_INTAKE_AIR, PID_STFT_1, PID_OIL_TEMP,
+                PID_EGR_ERROR, PID_CAT_TEMP_1, PID_LTFT_2, PID_STFT_2, PID_CAT_TEMP_2,
+                PID_FUEL_PRESSURE, PID_MAP, PID_VOLTAGE, PID_ADAPTER_VOLTAGE, PID_RPM,
+            )
+        }
 
         const val PID_LOAD = 0x04
         const val PID_COOLANT = 0x05

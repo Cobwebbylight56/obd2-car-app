@@ -18,6 +18,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.DirectionsCar
 import androidx.compose.material.icons.filled.LinkOff
 import androidx.compose.material.icons.filled.Science
@@ -116,6 +117,11 @@ fun MoreScreen(viewModel: ObdViewModel, onNavigate: (String) -> Unit) {
             SectionCard(title = "Diagnostics") {
                 Column {
                     MenuRow(
+                        Icons.Filled.Build,
+                        "Service",
+                        "Check every control unit, test the battery and charging",
+                    ) { onNavigate(Routes.SERVICE) }
+                    MenuRow(
                         Icons.Filled.DirectionsCar,
                         "Vehicle & adapter",
                         "VIN, ECU calibration, protocol, supported parameters",
@@ -183,10 +189,10 @@ fun MoreScreen(viewModel: ObdViewModel, onNavigate: (String) -> Unit) {
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Text(
-                        "It reads and clears standard emissions-related codes. It does not do " +
-                            "manufacturer-specific functions like ABS or airbag modules, key coding, or " +
-                            "service resets — those need protocols outside the OBD-II standard and differ " +
-                            "per marque.",
+                        "On cars from about 2008 on, Service can also read and clear faults in other " +
+                            "control units such as ABS and airbags. It doesn't release electronic " +
+                            "parking brakes, code keys or reset service lights: those commands are " +
+                            "different for every manufacturer, and most aren't published.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

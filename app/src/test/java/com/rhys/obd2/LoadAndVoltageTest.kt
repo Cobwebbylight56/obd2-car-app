@@ -1,6 +1,8 @@
 package com.rhys.obd2
 
+import com.rhys.obd2.data.BatteryTest
 import com.rhys.obd2.data.LoadEstimator
+import com.rhys.obd2.data.ObdRepository
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -86,11 +88,8 @@ class LoadAndVoltageTest {
     // Ruling the ECU's own load figure unusable
     // -----------------------------------------------------------------------------------
 
-    /** The rule as the repository applies it, isolated from the adapter. */
-    private fun implausible(percent: Double, rpm: Double?, speed: Double?): Boolean {
-        val idling = rpm != null && rpm in 300.0..1_400.0 && (speed == null || speed <= 0.0)
-        return idling && percent >= 92.0
-    }
+    private fun implausible(percent: Double, rpm: Double?, speed: Double?): Boolean =
+        ObdRepository.isParkedIdle(rpm, speed) && percent >= ObdRepository.IMPLAUSIBLE_LOAD_PERCENT
 
     @Test
     fun `the Freelander's reading is recognised as impossible`() {
@@ -128,11 +127,7 @@ class LoadAndVoltageTest {
     // Battery voltage from the adapter
     // -----------------------------------------------------------------------------------
 
-    private val voltagePattern = Regex("""\d{1,2}\.\d+""")
-    private val plausible = 6.0..36.0
-
-    private fun parseAtrv(raw: String): Double? =
-        voltagePattern.find(raw)?.value?.toDoubleOrNull()?.takeIf { it in plausible }
+    private fun parseAtrv(raw: String): Double? = BatteryTest.parseVolts(raw)
 
     @Test
     fun `every shape of ATRV reply a clone might give is understood`() {

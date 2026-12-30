@@ -1,9 +1,19 @@
 package com.rhys.obd2
 
 import android.app.Application
+import com.rhys.obd2.data.ConnectionState
+import com.rhys.obd2.data.LinkState
+import com.rhys.obd2.data.ObdForegroundService
 import com.rhys.obd2.data.ObdRepository
 import com.rhys.obd2.data.Settings
+import com.rhys.obd2.transport.AdapterKind
 import com.rhys.obd2.transport.DeviceScanner
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.launch
 
 /**
  * Holds the single connection to the car.
@@ -17,4 +27,23 @@ class Obd2App : Application() {
     val settings: Settings by lazy { Settings(this) }
     val repository: ObdRepository by lazy { ObdRepository(this, settings) }
     val scanner: DeviceScanner by lazy { DeviceScanner(this) }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+
+    override fun onCreate() {
+        super.onCreate()
+        // Android may only be asked for this while the app is on screen, which it is at the
+        // moment a connection is made. A refusal is survivable, so it is only ignored.
+        scope.launch {
+            combine(repository.connectionState, repository.link) { connection, link ->
+                connection is ConnectionState.Connected && connection.kind != AdapterKind.DEMO &&
+                    link !is LinkState.Lost
+            }.distinctUntilChanged().collect { connected ->
+                runCatching {
+                    if (connected) ObdForegroundService.start(this@Obd2App)
+                    else ObdForegroundService.stop(this@Obd2App)
+                }
+            }
+        }
+    }
 }

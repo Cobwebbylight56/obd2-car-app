@@ -45,6 +45,18 @@ class DemoTransport : ObdTransport {
     private var spaces = true
     private val startedAt = System.currentTimeMillis()
 
+    /** Who requests are addressed to, as set by ATSH. Null means everyone, the normal case. */
+    private var header: Int? = null
+
+    /** Other control units, so a full scan has something to find on a desk. */
+    private class DemoModule(val replyFrom: Int, val name: String?, val part: String?, var faults: String)
+    private val modules = mapOf(
+        0x7E0 to DemoModule(0x7E8, null, "06A906032HG", ""),
+        0x737 to DemoModule(0x73F, "AIRBAG", "5N0959655", "9001138B"),
+        0x752 to DemoModule(0x75A, null, "3C0907801", ""),
+        0x760 to DemoModule(0x768, "ABS", "1K0614517", "403511894035000A"),
+    )
+
     /** Cleared by mode 04, which is how the UI proves the "clear codes" path works. */
     private var storedDtcs = mutableListOf("P0301", "P0420", "P0171")
     private var pendingDtcs = mutableListOf("P0133")
@@ -75,7 +87,11 @@ class DemoTransport : ObdTransport {
     }
 
     private fun respondAt(command: String): String = when {
-        command == "ATZ" || command == "AT Z" -> "ELM327 v1.5"
+        command == "ATZ" || command == "AT Z" -> {
+            echo = true; headers = false; spaces = true; header = null
+            "ELM327 v1.5"
+        }
+        command.startsWith("ATSH") -> { header = command.drop(4).toIntOrNull(16); "OK" }
         command.startsWith("ATE") -> { echo = command.endsWith("1"); "OK" }
         command.startsWith("ATH") -> { headers = command.endsWith("1"); "OK" }
         command.startsWith("ATS") && command.length == 4 && command[3] in "01" -> {
@@ -89,6 +105,7 @@ class DemoTransport : ObdTransport {
     }
 
     private fun respondObd(command: String): String {
+        header?.takeIf { it != 0x7DF }?.let { return respondModule(it, command) }
         val mode = command.take(2)
         val rest = command.drop(2)
         val payload = when (mode) {
@@ -103,6 +120,27 @@ class DemoTransport : ObdTransport {
             else -> null
         } ?: return "NO DATA"
         return withHeaders(format(payload))
+    }
+
+    /** One unit answering for itself, split over several lines when it is long. */
+    private fun respondModule(request: Int, command: String): String {
+        val module = modules[request] ?: return "NO DATA"
+        val reply = when {
+            command == "3E00" -> "7E00"
+            command == "22F197" && module.name != null -> "62F197" + ascii(module.name, module.name.length)
+            command == "22F187" && module.part != null -> "62F187" + ascii(module.part, module.part.length)
+            command.startsWith("19") -> "5902FF" + module.faults
+            command == "14FFFFFF" -> { module.faults = ""; "54" }
+            else -> "7F" + command.take(2) + "31"
+        }
+        val id = "%03X".format(module.replyFrom)
+        val length = reply.length / 2
+        if (length <= 7) return id + hex(length) + reply.padEnd(14, 'A')
+        val lines = mutableListOf(id + "1%03X".format(length) + reply.take(12))
+        reply.drop(12).chunked(14).forEachIndexed { i, part ->
+            lines += id + "2%X".format((i + 1) and 0x0F) + part.padEnd(14, 'A')
+        }
+        return lines.joinToString("\r")
     }
 
     private fun mode01(pidHex: String): String? {

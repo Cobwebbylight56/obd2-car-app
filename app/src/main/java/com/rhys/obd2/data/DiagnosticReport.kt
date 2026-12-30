@@ -32,6 +32,10 @@ object DiagnosticReport {
         freezeFrame: FreezeFrame?,
         monitorTests: List<MonitorTest>,
         units: UnitSystem,
+        findings: List<Abnormality> = emptyList(),
+        modifications: VehicleModifications = VehicleModifications(),
+        /** Null when no full scan was done, which the report says. */
+        modules: List<com.rhys.obd2.obd.CarModule>? = null,
     ): String = buildString {
         val stamp = SimpleDateFormat("d MMMM yyyy 'at' HH:mm", Locale.UK).format(Date())
 
@@ -41,16 +45,24 @@ object DiagnosticReport {
         appendLine()
 
         vehicleSection(vehicle)
-        faultSection(dtcs)
+        modificationSection(modifications)
+        faultSection(dtcs, modifications)
+        moduleSection(modules)
+        findingSection(findings)
         freezeFrameSection(freezeFrame, units)
         readinessSection(readiness)
         monitorSection(monitorTests)
 
         appendLine("-".repeat(60))
         appendLine(
-            "Read over the standard OBD-II interface. Covers emissions-related systems " +
-                "only — it does not include ABS, airbag or other manufacturer-specific " +
-                "modules, so an empty report here does not mean the car has no faults at all."
+            if (modules == null) {
+                "Read over the standard OBD-II interface. Covers emissions-related systems " +
+                    "only: ABS, airbag and other control units were not checked, so an empty " +
+                    "report here does not mean the car has no faults at all."
+            } else {
+                "Covers emissions-related systems and the control units listed above. A unit " +
+                    "that isn't listed didn't answer, which is not the same as having no faults."
+            }
         )
     }
 
@@ -80,7 +92,51 @@ object DiagnosticReport {
         appendLine()
     }
 
-    private fun StringBuilder.faultSection(dtcs: DtcSnapshot?) {
+    private fun StringBuilder.modificationSection(mods: VehicleModifications) {
+        if (mods.isEmpty) return
+        appendLine("CHANGED FROM STANDARD (as told by the owner)")
+        appendLine("-".repeat(60))
+        mods.entries.forEach { mod ->
+            ModificationCatalogue[mod.componentId]?.let { appendLine("  ${mods.describe(mod, it)}") }
+        }
+        appendLine()
+    }
+
+    private fun StringBuilder.moduleSection(modules: List<com.rhys.obd2.obd.CarModule>?) {
+        if (modules == null) return
+        appendLine("ALL CONTROL UNITS")
+        appendLine("-".repeat(60))
+        modules.forEach { module ->
+            appendLine("  ${module.title}" + (module.partNumber?.let { " ($it)" } ?: ""))
+            when {
+                !module.faultsRead -> appendLine("      Answered, but wouldn't list its faults")
+                module.faults.isEmpty() -> appendLine("      No faults")
+                else -> module.faults.forEach { fault ->
+                    val now = when (fault.failingNow) { true -> ", failing now"; false -> ", not failing now"; null -> "" }
+                    appendLine("      ${fault.code}  ${fault.description}$now")
+                }
+            }
+        }
+        appendLine()
+    }
+
+    private fun StringBuilder.findingSection(findings: List<Abnormality>) {
+        if (findings.isEmpty()) return
+        appendLine("READINGS OUT OF RANGE THIS SESSION")
+        appendLine("-".repeat(60))
+        findings.forEach { found ->
+            val state = when {
+                found.suppressed -> "expected: ${found.explainedBy}"
+                found.active -> found.severity.label.lowercase(Locale.UK)
+                else -> "came back to normal"
+            }
+            appendLine("  ${found.label}: ${"%.1f".format(Locale.UK, found.value)} ${found.unit} ($state)")
+            found.expected?.let { appendLine("      Expected ${it.text} ${it.whenApplies}") }
+        }
+        appendLine()
+    }
+
+    private fun StringBuilder.faultSection(dtcs: DtcSnapshot?, mods: VehicleModifications) {
         appendLine("FAULT CODES")
         appendLine("-".repeat(60))
         if (dtcs == null) {
@@ -98,17 +154,20 @@ object DiagnosticReport {
             return
         }
 
-        codeList("Confirmed faults (turn the light on)", dtcs.stored)
-        codeList("Pending faults (seen once, not yet confirmed)", dtcs.pending)
-        codeList("Permanent codes (cannot be cleared with a scan tool)", dtcs.permanent)
+        codeList("Confirmed faults (turn the light on)", dtcs.stored, mods)
+        codeList("Pending faults (seen once, not yet confirmed)", dtcs.pending, mods)
+        codeList("Permanent codes (cannot be cleared with a scan tool)", dtcs.permanent, mods)
     }
 
-    private fun StringBuilder.codeList(heading: String, codes: List<Dtc>) {
+    private fun StringBuilder.codeList(heading: String, codes: List<Dtc>, mods: VehicleModifications) {
         if (codes.isEmpty()) return
         appendLine(heading)
         codes.sortedBy { it.severity.ordinal }.forEach { dtc ->
             appendLine("  ${dtc.code}  ${dtc.description}")
             appendLine("      Severity: ${dtc.severity.label}")
+            mods.explains(dtc.code)?.let { (mod, part) ->
+                appendLine("      Expected on this car: ${mods.describe(mod, part)}")
+            }
             if (dtc.manufacturerSpecific) {
                 appendLine("      Manufacturer-specific code — meaning varies by make.")
             }

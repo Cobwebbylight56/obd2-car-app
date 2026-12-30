@@ -65,6 +65,7 @@ fun ReadinessScreen(
     val findings by viewModel.findings.collectAsState()
     val warnings by viewModel.warnings.collectAsState()
     val link by viewModel.link.collectAsState()
+    val checked by viewModel.checkedCount.collectAsState()
 
     LazyColumn(
         modifier = Modifier
@@ -94,7 +95,7 @@ fun ReadinessScreen(
         // MOT rather than about today.
         item { LinkStatusCard(link) { viewModel.reconnect() } }
         item { WarningLightsCard(warnings) }
-        item { LiveFindingsCard(findings) }
+        item { LiveFindingsCard(findings, checked) }
 
         item {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {

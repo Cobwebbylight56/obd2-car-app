@@ -36,6 +36,13 @@ data class ModifiableComponent(
     val what: String,
     /** Live parameters whose normal ranges no longer apply. */
     val affectedPids: Set<Int> = emptySet(),
+    /**
+     * Of those, the ones this change can only push *down*.
+     *
+     * A cooler thermostat explains a cool engine and never a hot one. Without the
+     * distinction, declaring it told the app that an overheating engine was expected.
+     */
+    val explainsOnlyLow: Set<Int> = emptySet(),
     /** Fault code prefixes this component is responsible for setting. */
     val affectedCodes: List<String> = emptyList(),
     /** Which kinds of change make sense for this part, most likely first. */
@@ -71,7 +78,7 @@ object ModificationCatalogue {
                 "inlet manifold.",
             // Commanded EGR, EGR error, and the EGR temperature sensors.
             affectedPids = setOf(0x2C, 0x2D, 0x69, 0x6A, 0x6B),
-            affectedCodes = listOf("P040", "P041", "P0487", "P0488", "P1436", "P1406"),
+            affectedCodes = listOf("P040", "P0486", "P0487", "P0488", "P0489", "P0490"),
             expectedInstead = "EGR error will read a large constant value or nothing at all, " +
                 "and intake air temperature will run slightly cooler than standard. Neither " +
                 "is a fault on a car with the EGR blanked.",
@@ -82,7 +89,7 @@ object ModificationCatalogue {
             what = "The heat exchanger that cools recirculated exhaust gas before it " +
                 "re-enters the inlet.",
             affectedPids = setOf(0x69, 0x6A, 0x6B),
-            affectedCodes = listOf("P040", "P0401", "P0404"),
+            affectedCodes = listOf("P0400", "P0401", "P2457"),
         ),
         ModifiableComponent(
             id = "swirl_flaps",
@@ -102,7 +109,7 @@ object ModificationCatalogue {
                 "gutted when regeneration fails or the filter blocks.",
             affectedPids = setOf(0x7A, 0x7B, 0x7C, 0x86, 0x87),
             affectedCodes = listOf("P2002", "P2003", "P242", "P2452", "P2453", "P2454",
-                "P2455", "P2456", "P2457", "P2458", "P2459", "P2463", "P1471"),
+                "P2455", "P2456", "P2458", "P2459", "P2463"),
             expectedInstead = "Differential pressure across the filter will read near zero " +
                 "and no regeneration will ever be commanded.",
         ),
@@ -156,7 +163,10 @@ object ModificationCatalogue {
             what = "Holds the engine at its operating temperature. Sometimes replaced with a " +
                 "cooler-opening one on a mapped car.",
             affectedPids = setOf(0x05, 0x67),
-            affectedCodes = listOf("P0128", "P0125", "P0126", "P0116", "P0117", "P0118"),
+            explainsOnlyLow = setOf(0x05, 0x67),
+            // Too cool, and slow to warm. The sensor's own circuit faults (P0117, P0118)
+            // are not explained by any thermostat.
+            affectedCodes = listOf("P0125", "P0126", "P0128"),
             kinds = listOf(ModKind.MODIFIED, ModKind.REMOVED, ModKind.UPGRADED),
             expectedInstead = "The engine will settle at a lower coolant temperature than " +
                 "standard and may take longer to get there.",
@@ -212,7 +222,11 @@ object ModificationCatalogue {
             name = "AdBlue / SCR system",
             what = "Urea injection to clean up NOx on a modern diesel.",
             affectedPids = setOf(0x83, 0x85),
-            affectedCodes = listOf("P20", "P21"),
+            // The reductant blocks only. A shorter prefix would also swallow the throttle
+            // actuator (P2100s), the particulate filter (P2002) and exhaust temperature
+            // sensors, none of which this explains.
+            affectedCodes = listOf("P203A", "P203B", "P203C", "P203D", "P203E", "P203F",
+                "P204", "P205", "P206", "P20E", "P20F"),
             expectedInstead = "Reductant-system codes will set and stay set.",
         ),
         ModifiableComponent(
@@ -254,15 +268,17 @@ data class VehicleModifications(val entries: List<Modification> = emptyList()) {
      * responsible. "Outside the standard range because the EGR is blanked" is useful;
      * "suppressed" on its own is the app being mysterious about its own reasoning.
      */
-    fun explains(pid: Int): Pair<Modification, ModifiableComponent>? =
-        components.firstOrNull { (_, component) -> pid in component.affectedPids }
+    fun explains(pid: Int, readingHigh: Boolean = false): Pair<Modification, ModifiableComponent>? =
+        components.firstOrNull { (_, component) ->
+            pid in component.affectedPids && !(readingHigh && pid in component.explainsOnlyLow)
+        }
 
     /**
      * The modification that explains this fault code, if one does.
      *
-     * Matched on prefix because manufacturers extend the standard ranges — a Land Rover
-     * P1436 is in the same family as the generic P0400s, and listing every variant of every
-     * code every manufacturer has ever defined is not a list anyone can keep correct.
+     * Standard codes only, matched on prefix where a whole block belongs to one part.
+     * Manufacturer codes (P1xxx) mean different things on different makes, so none are
+     * claimed here: calling an unknown code "expected" is how a real fault gets missed.
      */
     fun explains(code: String): Pair<Modification, ModifiableComponent>? {
         val normalised = code.trim().uppercase()

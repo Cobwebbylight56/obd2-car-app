@@ -42,6 +42,27 @@ data class Readiness(
     companion object {
 
         /**
+         * One answer from several control units' answers to service 01 PID 01.
+         *
+         * On the older buses more than one unit replies. The gearbox saying "no light, no
+         * faults" is true and says nothing about the engine, so the lamp is on if *anyone*
+         * says it is and the faults are added up. Keeping just one reply, picked by sort
+         * order, let a healthy gearbox hide a lit engine light.
+         *
+         * The self-tests are taken from the unit that runs the most of them: the engine.
+         */
+        fun combine(replies: List<IntArray>): IntArray? {
+            val usable = replies.filter { it.isNotEmpty() }
+            val engine = usable.maxByOrNull { reply ->
+                (reply.getOrElse(1) { 0 } and 0x07).countOneBits() +
+                    reply.getOrElse(2) { 0 }.countOneBits()
+            } ?: return null
+            val lamp = usable.fold(0) { acc, reply -> acc or (reply[0] and 0x80) }
+            val faults = usable.sumOf { it[0] and 0x7F }.coerceAtMost(0x7F)
+            return engine.copyOf().also { it[0] = lamp or faults }
+        }
+
+        /**
          * @param data the four bytes returned by PID 01 or 41
          *
          * Byte A carries the MIL bit and the confirmed-DTC count. Byte B holds the three

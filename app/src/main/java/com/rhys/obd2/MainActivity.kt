@@ -57,6 +57,12 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        // Back at the car with the app in hand: look for it now, not at the next retry.
+        (application as Obd2App).repository.onAppVisible()
+    }
+
     /** The permissions a BLE scan needs on this Android version, ignoring the optional ones. */
     private fun scanPermissions(): List<String> =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {

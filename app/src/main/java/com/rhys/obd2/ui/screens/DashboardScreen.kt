@@ -166,9 +166,12 @@ fun DashboardScreen(
             }
         }
 
-        if (codes != null && codes!!.stored.isNotEmpty()) {
+        // Codes a declared modification accounts for don't raise the alarm. They are still
+        // on the Codes screen, marked as expected.
+        val unexplained = codes?.stored.orEmpty().count { viewModel.modificationExplaining(it.code) == null }
+        if (unexplained > 0) {
             item(span = { GridItemSpan(2) }) {
-                FaultBanner(codes!!.stored.size, onOpenCodes)
+                FaultBanner(unexplained, onOpenCodes)
             }
         }
 

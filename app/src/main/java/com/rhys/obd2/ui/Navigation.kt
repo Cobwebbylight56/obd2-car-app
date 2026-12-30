@@ -44,6 +44,7 @@ import com.rhys.obd2.ui.screens.LogsScreen
 import com.rhys.obd2.ui.screens.MonitorTestScreen
 import com.rhys.obd2.ui.screens.MoreScreen
 import com.rhys.obd2.ui.screens.ReadinessScreen
+import com.rhys.obd2.ui.screens.ServiceScreen
 import com.rhys.obd2.ui.screens.SettingsScreen
 import com.rhys.obd2.ui.screens.TripDetailScreen
 import com.rhys.obd2.ui.screens.TerminalScreen
@@ -60,6 +61,7 @@ object Routes {
     const val VEHICLE = "vehicle"
     const val TESTS = "tests"
     const val LOGS = "logs"
+    const val SERVICE = "service"
     const val TERMINAL = "terminal"
     const val SETTINGS = "settings"
     const val LOOKUP = "lookup"
@@ -119,12 +121,15 @@ fun OpenObdApp(
     val currentRoute = backStack?.destination?.route
     val showBottomBar = currentRoute in BOTTOM_BAR.map { it.route }
 
-    // Only two screens show live values. Everywhere else, polling would compete with
-    // whatever that screen is actually trying to read, so it is stopped centrally here
-    // rather than in each screen's own disposal — which would otherwise race with the
-    // incoming screen starting it again.
+    // Two screens show live values and ask for them at full speed themselves. Everywhere
+    // else the car is still watched, just more slowly: faults and warning lights don't wait
+    // for the right tab to be open. Only the terminal gets the adapter to itself.
     LaunchedEffect(currentRoute) {
-        if (currentRoute != null && currentRoute !in LIVE_ROUTES) viewModel.stopPolling()
+        when (currentRoute) {
+            null, in LIVE_ROUTES -> Unit
+            Routes.TERMINAL -> viewModel.pausePolling()
+            else -> viewModel.watchInBackground()
+        }
     }
 
     Scaffold(
@@ -197,6 +202,7 @@ fun OpenObdApp(
                         onBack = { navController.popBackStack() },
                     )
                 }
+                composable(Routes.SERVICE) { ServiceScreen(viewModel, onBack = { navController.popBackStack() }) }
                 composable(Routes.TERMINAL) { TerminalScreen(viewModel, onBack = { navController.popBackStack() }) }
                 composable(Routes.SETTINGS) { SettingsScreen(viewModel, onBack = { navController.popBackStack() }) }
                 composable(Routes.LOOKUP) { CodeLookupScreen(onBack = { navController.popBackStack() }) }

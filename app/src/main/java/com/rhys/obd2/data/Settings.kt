@@ -87,6 +87,18 @@ class Settings(context: Context) {
             }.apply()
         }
 
+    /**
+     * Which car was last identified through a given adapter.
+     *
+     * Used only when the car's identity can't be read, so that one dropped reply doesn't
+     * file the Freelander as a brand new car with none of its history or modifications.
+     */
+    fun lastCarFor(adapterAddress: String): String? = prefs.getString("car_$adapterAddress", null)
+
+    fun rememberCar(adapterAddress: String, vehicleKey: String) {
+        prefs.edit().putString("car_$adapterAddress", vehicleKey).apply()
+    }
+
     private fun loadDashboardPids(): List<Int> {
         val stored = prefs.getString(KEY_DASHBOARD, null) ?: return PidRegistry.DEFAULT_DASHBOARD
         val parsed = stored.split(',').mapNotNull { it.trim().toIntOrNull() }

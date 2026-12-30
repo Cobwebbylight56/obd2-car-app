@@ -10,14 +10,15 @@ import android.content.Intent
 import android.os.Build
 import android.os.IBinder
 import com.rhys.obd2.MainActivity
+import com.rhys.obd2.Obd2App
 import com.rhys.obd2.R
 
 /**
- * Keeps the app alive while a trip is being recorded.
+ * Keeps the app running for as long as it is connected to a car.
  *
- * Without this, Android will happily suspend the process the moment the screen goes off
- * or the user switches to their maps app, which silently truncates the log — exactly
- * when the recording matters most.
+ * Without this Android suspends it soon after the screen goes off or another app is opened.
+ * That stops monitoring without a word, and from the driver's seat it looks exactly like
+ * the app freezing. The notification says so honestly, with a button to let the car go.
  */
 class ObdForegroundService : Service() {
 
@@ -26,12 +27,27 @@ class ObdForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                stopSelf()
+                letGo()
                 return START_NOT_STICKY
             }
         }
-        startForeground(NOTIFICATION_ID, buildNotification())
-        return START_STICKY
+        // Refused if a permission it relies on isn't granted. Carrying on without it beats
+        // crashing; the app then only runs while it's on screen, as it did before.
+        runCatching { startForeground(NOTIFICATION_ID, buildNotification()) }.onFailure { stopSelf() }
+        // Not restarted by Android on its own: there would be no connection behind it.
+        return START_NOT_STICKY
+    }
+
+    /** Swiped away. Unless a trip is being recorded, that means finished with the car. */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        if (!(application as Obd2App).repository.tripLogger.isLogging.value) letGo()
+    }
+
+    private fun letGo() {
+        val repository = (application as Obd2App).repository
+        repository.tripLogger.stop()
+        repository.disconnect()
+        stopSelf()
     }
 
     private fun buildNotification(): Notification {
@@ -54,8 +70,18 @@ class ObdForegroundService : Service() {
         }
 
         return builder
-            .setContentTitle("Recording trip data")
-            .setContentText("Connected to the vehicle. Tap to return to OpenOBD.")
+            .setContentTitle("Connected to your car")
+            .setContentText("Watching for faults and warning lights.")
+            .addAction(
+                Notification.Action.Builder(
+                    null as android.graphics.drawable.Icon?, "Disconnect",
+                    PendingIntent.getService(
+                        this, 1,
+                        Intent(this, ObdForegroundService::class.java).setAction(ACTION_STOP),
+                        PendingIntent.FLAG_IMMUTABLE,
+                    ),
+                ).build(),
+            )
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentIntent(open)
             .setOngoing(true)
@@ -67,8 +93,8 @@ class ObdForegroundService : Service() {
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         if (manager.getNotificationChannel(CHANNEL_ID) != null) return
         manager.createNotificationChannel(
-            NotificationChannel(CHANNEL_ID, "Trip recording", NotificationManager.IMPORTANCE_LOW).apply {
-                description = "Shown while OpenOBD is recording data from the vehicle"
+            NotificationChannel(CHANNEL_ID, "Connected to a car", NotificationManager.IMPORTANCE_LOW).apply {
+                description = "Shown while OpenOBD is connected and watching the car"
                 setShowBadge(false)
             }
         )
@@ -77,7 +103,7 @@ class ObdForegroundService : Service() {
     companion object {
         private const val CHANNEL_ID = "obd_recording"
         private const val NOTIFICATION_ID = 4711
-        const val ACTION_STOP = "com.rhys.obd2.STOP_RECORDING"
+        const val ACTION_STOP = "com.rhys.obd2.DISCONNECT"
 
         fun start(context: Context) {
             val intent = Intent(context, ObdForegroundService::class.java)

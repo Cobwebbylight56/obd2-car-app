@@ -205,13 +205,112 @@ class DiagnosticLogicTest {
     }
 
     @Test
-    fun `manufacturer variants of a suppressed code are matched too`() {
-        // Land Rover's P1436 is in the same family as the generic P0400s, and listing every
-        // manufacturer's variant of every code is not a list anyone can keep correct.
+    fun `a blanked EGR explains EGR codes and nothing near them`() {
         val mods = VehicleModifications(listOf(Modification("egr", ModKind.BLANKED)))
         assertNotNull(mods.explains("P0401"))
-        assertNotNull(mods.explains("P1436"))
+        assertNull("secondary air injection", mods.explains("P0411"))
+        assertNull("a manufacturer code whose meaning varies by make", mods.explains("P1436"))
         assertNull(mods.explains("P0171"))
+    }
+
+    @Test
+    fun `removing AdBlue does not explain a dead throttle or a blocked filter`() {
+        val mods = VehicleModifications(listOf(Modification("scr", ModKind.DISABLED)))
+        assertNotNull(mods.explains("P20EE"))
+        listOf("P2100", "P2111", "P2135", "P2002", "P2015").forEach {
+            assertNull("$it is not an AdBlue fault", mods.explains(it))
+        }
+    }
+
+    @Test
+    fun `a changed thermostat never explains an overheating engine`() {
+        monitor.setModifications(
+            VehicleModifications(listOf(Modification("thermostat", ModKind.MODIFIED)))
+        )
+        warmIdle()
+        val hot = repeat(AbnormalReadingMonitor.PID_COOLANT, 110.0)!!
+        assertTrue("running hot is not what a cooler thermostat does", !hot.suppressed)
+        val boiling = repeat(AbnormalReadingMonitor.PID_COOLANT, 125.0, times = 1)!!
+        assertTrue(!boiling.suppressed)
+        assertEquals(AbnormalSeverity.SERIOUS, boiling.severity)
+    }
+
+    @Test
+    fun `nothing serious is explained away by any modification`() {
+        val every = ModificationCatalogue.all.map { Modification(it.id, it.kinds.first()) }
+        monitor.setModifications(VehicleModifications(every))
+        warmIdle()
+        listOf(
+            AbnormalReadingMonitor.PID_COOLANT to 125.0,
+            AbnormalReadingMonitor.PID_VOLTAGE to 11.9,
+            AbnormalReadingMonitor.PID_CAT_TEMP_1 to 950.0,
+            AbnormalReadingMonitor.PID_OIL_TEMP to 150.0,
+        ).forEach { (pid, value) ->
+            assertTrue("reading $pid at $value was explained away", !repeat(pid, value)!!.suppressed)
+        }
+    }
+
+    @Test
+    fun `declaring a part settles a reading already flagged, and undoing it brings it back`() {
+        warmIdle()
+        repeat(AbnormalReadingMonitor.PID_EGR_ERROR, 80.0)
+        assertTrue(!monitor.findings.single().suppressed)
+        monitor.setModifications(VehicleModifications(listOf(Modification("egr", ModKind.BLANKED))))
+        assertTrue(monitor.findings.single().suppressed)
+        monitor.setModifications(VehicleModifications())
+        assertTrue(!monitor.findings.single().suppressed)
+        assertEquals(AbnormalSeverity.NOTABLE, monitor.findings.single().severity)
+    }
+
+    @Test
+    fun `switching the engine off does not repair the alternator`() {
+        warmIdle()
+        repeat(AbnormalReadingMonitor.PID_VOLTAGE, 12.3)
+        monitor.observe(AbnormalReadingMonitor.PID_RPM, 0.0)
+        assertNull(repeat(AbnormalReadingMonitor.PID_VOLTAGE, 12.3, times = 30))
+        assertTrue("still an open fault", monitor.findings.single().active)
+    }
+
+    @Test
+    fun `a diesel idling at outside pressure is normal`() {
+        monitor.setDiesel(true)
+        warmIdle()
+        assertNull(repeat(AbnormalReadingMonitor.PID_MAP, 101.0, times = 20))
+        assertTrue(monitor.findings.isEmpty())
+    }
+
+    @Test
+    fun `a petrol engine idling at outside pressure is not`() {
+        monitor.setDiesel(false)
+        warmIdle()
+        assertNotNull(repeat(AbnormalReadingMonitor.PID_MAP, 75.0))
+    }
+
+    @Test
+    fun `sitting with the ignition on does not count as time to warm up`() {
+        var now = 0L
+        val m = AbnormalReadingMonitor { now }
+        repeat(120) { m.observe(AbnormalReadingMonitor.PID_RPM, 0.0); now += 10_000 }
+        m.observe(AbnormalReadingMonitor.PID_RPM, 800.0)
+        m.observe(AbnormalReadingMonitor.PID_SPEED, 60.0)
+        repeat(5) { assertNull(m.observe(AbnormalReadingMonitor.PID_COOLANT, 40.0)) }
+    }
+
+    @Test
+    fun `an engine still cold after a proper drive is reported`() {
+        var now = 0L
+        val m = AbnormalReadingMonitor { now }
+        m.observe(AbnormalReadingMonitor.PID_SPEED, 80.0)
+        repeat(120) { m.observe(AbnormalReadingMonitor.PID_RPM, 2_000.0); now += 10_000 }
+        val raised = (1..3).mapNotNull { m.observe(AbnormalReadingMonitor.PID_COOLANT, 55.0) }
+        assertEquals(1, raised.size)
+    }
+
+    @Test
+    fun `it says how many readings it has really checked`() {
+        assertEquals(0, monitor.checkedCount)
+        warmIdle()
+        assertEquals("speed has no rule of its own", 2, monitor.checkedCount)
     }
 
     @Test

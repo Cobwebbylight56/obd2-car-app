@@ -50,7 +50,15 @@ class LoadEstimator {
     private var idleAirPerRev = Double.MAX_VALUE
     private var peakDensity = 0.0
     private var idleDensity = Double.MAX_VALUE
-    private var samples = 0
+    private var airSamples = 0
+    private var densitySamples = 0
+    private val recentAir = ArrayDeque<Double>()
+    private val recentDensity = ArrayDeque<Double>()
+    private var throttleLow = Double.MAX_VALUE
+    private var throttleHigh = 0.0
+
+    /** Which input won last time, so a gap in the better one doesn't flip the scale. */
+    private var lastBasis: String? = null
 
     /** Highest air-per-revolution seen, exposed for the diagnostic report. */
     val learnedPeak: Double get() = peakAirPerRev
@@ -63,7 +71,65 @@ class LoadEstimator {
         idleAirPerRev = Double.MAX_VALUE
         peakDensity = 0.0
         idleDensity = Double.MAX_VALUE
-        samples = 0
+        airSamples = 0
+        densitySamples = 0
+        recentAir.clear()
+        recentDensity.clear()
+        throttleLow = Double.MAX_VALUE
+        throttleHigh = 0.0
+        lastBasis = null
+    }
+
+    /**
+     * The figure to show, from whatever the car gives.
+     *
+     * A stopped engine is at zero load and that is a reading, not a missing input. Treating
+     * it as missing made the gauge drop to "throttle position only" every time the engine
+     * was switched off, which looked as though the car had never reported airflow.
+     */
+    fun estimate(
+        maf: Double?,
+        map: Double?,
+        rpm: Double?,
+        intakeAirC: Double?,
+        throttle: Double?,
+    ): Estimate? {
+        if (rpm != null && rpm < MIN_RPM) return Estimate(0.0, Confidence.GOOD, "engine not running")
+        val result = fromAirflow(maf, rpm)
+            ?: fromPressure(map, rpm, intakeAirC)
+            ?: fromThrottle(throttle)
+        // A single missed airflow reading must not swap in a figure on a different scale.
+        if (result != null && lastBasis == AIRFLOW && result.basis != AIRFLOW && maf == null &&
+            airSamples > 0 && ++airMisses < MISSES_BEFORE_SWITCH
+        ) return null
+        if (result?.basis == AIRFLOW) airMisses = 0
+        lastBasis = result?.basis ?: lastBasis
+        return result
+    }
+
+    private var airMisses = 0
+
+    /**
+     * The middle of the last three.
+     *
+     * Airflow and engine speed are read a moment apart, so during a blip of throttle one is
+     * fresh and the other isn't, and the ratio jumps to something the engine never did. The
+     * ends of the scale only ever widen, so one such jump would spoil it for the session.
+     */
+    private fun ArrayDeque<Double>.steady(value: Double): Double {
+        addLast(value)
+        if (size > 3) removeFirst()
+        return if (size < 3) value else sorted()[1]
+    }
+
+    /**
+     * Until the engine has been worked, its ceiling is assumed to be twice its floor.
+     *
+     * Otherwise the small wobble of an ordinary idle is stretched to fill the whole dial.
+     */
+    private fun scaled(value: Double, floor: Double, peak: Double): Double {
+        val ceiling = maxOf(peak, floor * PROVISIONAL_RATIO)
+        return ((value - floor) / (ceiling - floor) * 100.0).coerceIn(0.0, 100.0)
     }
 
     /**
@@ -77,29 +143,20 @@ class LoadEstimator {
         if (rpm < MIN_RPM || mafGramsPerSecond <= 0.0) return null
 
         val airPerRev = mafGramsPerSecond / rpm
-        if (airPerRev > peakAirPerRev) peakAirPerRev = airPerRev
-        if (airPerRev < idleAirPerRev) idleAirPerRev = airPerRev
-        samples++
-
-        val span = peakAirPerRev - idleAirPerRev
-        // Until the engine has been worked, the floor and the ceiling are the same reading
-        // and the fraction is undefined. Reporting zero is honest — nothing has been seen
-        // that is harder than the least the engine has done — and, unlike reporting a
-        // hundred, it does not look like a fault.
-        if (span < MIN_SPAN) {
-            return Estimate(0.0, Confidence.LEARNING, "airflow and engine speed")
-        }
-
-        val percent = ((airPerRev - idleAirPerRev) / span * 100.0).coerceIn(0.0, 100.0)
+        val steady = recentAir.steady(airPerRev)
+        if (steady > peakAirPerRev) peakAirPerRev = steady
+        if (steady < idleAirPerRev) idleAirPerRev = steady
+        airSamples++
 
         return Estimate(
-            percent = percent,
+            percent = scaled(airPerRev, idleAirPerRev, peakAirPerRev),
             confidence = when {
-                samples < LEARNING_SAMPLES -> Confidence.LEARNING
-                samples < CONFIDENT_SAMPLES -> Confidence.FAIR
+                airSamples < LEARNING_SAMPLES || peakAirPerRev < idleAirPerRev * PROVISIONAL_RATIO ->
+                    Confidence.LEARNING
+                airSamples < CONFIDENT_SAMPLES -> Confidence.FAIR
                 else -> Confidence.GOOD
             },
-            basis = "airflow and engine speed",
+            basis = AIRFLOW,
         )
     }
 
@@ -111,11 +168,8 @@ class LoadEstimator {
      * Air mass per revolution is proportional to manifold absolute pressure divided by
      * intake air temperature in kelvin, so the same learned floor and ceiling work on it.
      *
-     * **This is what a Freelander Td4 needs.** Its throttle reading is a flat 0.00% however
-     * it is driven, because a diesel has no throttle plate — only an anti-shudder flap that
-     * sits open. Falling straight from airflow to throttle gave a gauge pinned at zero,
-     * which is no more use than the 100% it replaced. Boost pressure, on a turbo diesel, is
-     * very nearly a direct measure of how hard it is working.
+     * On a turbo diesel boost pressure follows how hard the engine is working closely, and
+     * throttle position often doesn't move at all, so this comes before throttle.
      *
      * @param mapKilopascals manifold absolute pressure, PID 0B.
      * @param rpm engine speed, PID 0C.
@@ -134,24 +188,20 @@ class LoadEstimator {
         val kelvin = ((intakeAirC ?: DEFAULT_INTAKE_C) + 273.15).coerceAtLeast(200.0)
         val density = mapKilopascals / kelvin
 
-        if (density > peakDensity) peakDensity = density
-        if (density < idleDensity) idleDensity = density
-        samples++
-
-        val span = peakDensity - idleDensity
-        if (span < MIN_DENSITY_SPAN) {
-            return Estimate(0.0, Confidence.LEARNING, "boost pressure and engine speed")
-        }
+        val steady = recentDensity.steady(density)
+        if (steady > peakDensity) peakDensity = steady
+        if (steady < idleDensity) idleDensity = steady
+        densitySamples++
 
         return Estimate(
-            percent = ((density - idleDensity) / span * 100.0).coerceIn(0.0, 100.0),
+            percent = scaled(density, idleDensity, peakDensity),
             confidence = when {
-                samples < LEARNING_SAMPLES -> Confidence.LEARNING
+                densitySamples < LEARNING_SAMPLES -> Confidence.LEARNING
                 else -> Confidence.FAIR
             },
             // Never GOOD. Pressure is a good proxy and it is still a proxy — it does not
             // know how much fuel is being injected, which on a diesel is what load is.
-            basis = "boost pressure and engine speed",
+            basis = PRESSURE,
         )
     }
 
@@ -160,14 +210,18 @@ class LoadEstimator {
      *
      * A genuinely poor substitute and labelled as one. Pedal position is a request, not a
      * result — the same pedal at 2000 rpm in top gear and in first is two very different
-     * loads — and on a diesel the reading may not correspond to a throttle plate at all,
-     * which is why a Freelander sits at a flat 0.00% however it is driven.
+     * loads — and on a diesel the reading may not correspond to a throttle plate at all.
      *
      * It is offered only because a rough shape is more use than an empty dial, and only
      * when there is no airflow reading to do better with.
      */
     fun fromThrottle(throttlePercent: Double?): Estimate? {
         if (throttlePercent == null) return null
+        // A throttle that has never moved is not a throttle reading. Plenty of diesels
+        // answer a constant, and a dial stuck at 0% looks like a measurement.
+        throttleLow = minOf(throttleLow, throttlePercent)
+        throttleHigh = maxOf(throttleHigh, throttlePercent)
+        if (throttleHigh - throttleLow < MIN_THROTTLE_TRAVEL) return null
         return Estimate(
             percent = throttlePercent.coerceIn(0.0, 100.0),
             confidence = Confidence.LEARNING,
@@ -180,13 +234,11 @@ class LoadEstimator {
         const val LEARNING_SAMPLES = 60
         const val CONFIDENT_SAMPLES = 400
 
-        /**
-         * How far apart the floor and the ceiling must be before the scale means anything.
-         *
-         * In grams of air per revolution. A tenth of the idle figure is enough to be
-         * outside sensor noise and small enough that one brisk pull-away establishes it.
-         */
-        const val MIN_SPAN = 0.0005
+        const val AIRFLOW = "airflow and engine speed"
+        const val PRESSURE = "boost pressure and engine speed"
+        const val PROVISIONAL_RATIO = 2.0
+        const val MIN_THROTTLE_TRAVEL = 3.0
+        const val MISSES_BEFORE_SWITCH = 10
 
         /**
          * Assumed intake air temperature when the car will not report it.
@@ -196,8 +248,5 @@ class LoadEstimator {
          * assuming it is far better than refusing to produce a figure without it.
          */
         const val DEFAULT_INTAKE_C = 20.0
-
-        /** In kPa per kelvin. An idling diesel sits near 0.11; on full boost, near 0.7. */
-        const val MIN_DENSITY_SPAN = 0.02
     }
 }

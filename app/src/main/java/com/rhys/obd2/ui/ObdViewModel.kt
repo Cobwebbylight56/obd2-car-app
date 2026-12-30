@@ -6,7 +6,6 @@ import androidx.lifecycle.viewModelScope
 import com.rhys.obd2.Obd2App
 import com.rhys.obd2.data.ConnectionState
 import com.rhys.obd2.data.DiagnosticReport
-import com.rhys.obd2.data.ObdForegroundService
 import com.rhys.obd2.data.Garage
 import com.rhys.obd2.data.Modification
 import com.rhys.obd2.data.ObdRepository
@@ -90,11 +89,15 @@ class ObdViewModel(application: Application) : AndroidViewModel(application) {
      * Null when nothing explains it, which is the normal case and means the code should be
      * treated exactly as seriously as it looks.
      */
-    fun modificationExplaining(code: String): String? {
-        val mods = repository.garage.modificationsFor(currentVehicle.value?.key)
-        val (mod, component) = mods.explains(code) ?: return null
-        return mods.describe(mod, component)
-    }
+    fun modificationExplaining(code: String): String? = repository.explain(code)
+
+    // ---------------------------------------------------------------------------------
+    // Service jobs
+    // ---------------------------------------------------------------------------------
+
+    val service get() = repository.service
+    val checkedCount get() = repository.checkedCount
+    val codeReadFailed get() = repository.codeReadFailed
 
     val vehicles get() = repository.garage.vehicles
     val currentVehicle get() = repository.currentVehicle
@@ -227,10 +230,9 @@ class ObdViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Polls the dashboard's chosen PIDs. */
     fun startDashboardPolling() {
-        val chosen = settings.dashboardPids.value
-        val supported = supportedPids.value
-        val targets = if (supported.isEmpty()) chosen else chosen.filter { it in supported }
-        repository.startPolling(targets.ifEmpty { PidRegistry.DEFAULT_DASHBOARD })
+        // Passed on whole. The repository knows what this car reports, and dropping "load"
+        // here because the car lacks it also dropped the request to work it out.
+        repository.startPolling(settings.dashboardPids.value.ifEmpty { PidRegistry.DEFAULT_DASHBOARD })
     }
 
     /** Polls an arbitrary set, used by the live data screen when the user picks rows. */
@@ -238,7 +240,9 @@ class ObdViewModel(application: Application) : AndroidViewModel(application) {
         repository.startPolling(pids)
     }
 
-    fun stopPolling() = repository.stopPolling()
+    fun watchInBackground() = repository.watchInBackground()
+
+    fun pausePolling() = repository.pausePolling()
 
     fun setDashboardPids(pids: List<Int>) {
         settings.setDashboardPids(pids)
@@ -250,7 +254,10 @@ class ObdViewModel(application: Application) : AndroidViewModel(application) {
     // ---------------------------------------------------------------------------------
 
     fun refreshDtcs() = viewModelScope.launch {
-        repository.refreshDtcs()
+        if (repository.refreshDtcs() == null && repository.isConnected) {
+            _message.value = "The car didn't answer. That doesn't mean there are no faults, so try again."
+            return@launch
+        }
         repository.refreshFreezeFrame()
     }
 
@@ -270,13 +277,11 @@ class ObdViewModel(application: Application) : AndroidViewModel(application) {
             .distinct()
             .mapNotNull { PidRegistry[it] }
         repository.tripLogger.start(pids)
-        ObdForegroundService.start(getApplication())
     }
 
     fun stopLogging(): File? {
         val stats = repository.tripLogger.stats.value
         val file = repository.tripLogger.stop()
-        ObdForegroundService.stop(getApplication())
         if (file != null) {
             _message.value = "Saved ${file.name}"
             stats?.let {
@@ -317,6 +322,9 @@ class ObdViewModel(application: Application) : AndroidViewModel(application) {
             freezeFrame = freezeFrame.value,
             monitorTests = monitorTests.value,
             units = settings.units.value,
+            findings = repository.findings.value,
+            modifications = repository.garage.modificationsFor(currentVehicle.value?.key),
+            modules = repository.service.scan.value.takeIf { it.finishedAt != null }?.modules,
         )
         return runCatching { DiagnosticReport.save(getApplication(), text) }
             .onFailure { _message.value = "Couldn't save the report: ${it.message}" }

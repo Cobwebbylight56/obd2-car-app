@@ -78,7 +78,7 @@ class LoadEstimatorTest {
         e.fromAirflow(4.0, 800.0)                               // floor
         e.fromAirflow(20.0, 2000.0)                             // 0.010 g per rev
         val beforeHarderPull = e.fromAirflow(20.0, 2000.0)!!.percent
-        e.fromAirflow(40.0, 2000.0)                             // a harder pull raises it
+        repeat(3) { e.fromAirflow(40.0, 2000.0) }               // a harder pull raises it
         val after = e.fromAirflow(20.0, 2000.0)!!.percent
 
         assertEquals("was the ceiling", 100.0, beforeHarderPull, 0.1)
@@ -92,7 +92,7 @@ class LoadEstimatorTest {
         e.fromAirflow(20.0, 2000.0)                             // 0.010, floor and ceiling
         e.fromAirflow(40.0, 2000.0)                             // 0.020, new ceiling
         val before = e.fromAirflow(20.0, 2000.0)!!.percent
-        e.fromAirflow(4.0, 800.0)                               // 0.005, a quieter idle
+        repeat(3) { e.fromAirflow(4.0, 800.0) }                 // 0.005, a quieter idle
         val after = e.fromAirflow(20.0, 2000.0)!!.percent
 
         assertEquals("was the floor", 0.0, before, 0.1)
@@ -144,6 +144,7 @@ class LoadEstimatorTest {
     @Test
     fun `the throttle fallback is labelled as the poor substitute it is`() {
         val e = LoadEstimator()
+        e.fromThrottle(12.0)
         val t = e.fromThrottle(42.0)!!
         assertEquals(42.0, t.percent, 0.01)
         assertEquals(LoadEstimator.Confidence.LEARNING, t.confidence)
@@ -156,8 +157,51 @@ class LoadEstimatorTest {
         e.learnRange()
         assertTrue(e.fromAirflow(80.0, 2000.0)!!.percent <= 100.0)
         assertTrue(e.fromAirflow(0.001, 6000.0)!!.percent >= 0.0)
+        e.fromThrottle(10.0)
         assertTrue(e.fromThrottle(140.0)!!.percent <= 100.0)
         assertTrue(e.fromThrottle(-5.0)!!.percent >= 0.0)
+    }
+
+    @Test
+    fun `a throttle that never moves is not shown as a reading`() {
+        val e = LoadEstimator()
+        repeat(50) { assertNull(e.fromThrottle(0.0)) }
+    }
+
+    @Test
+    fun `one mismatched pair of readings does not stretch the scale`() {
+        // Airflow from during a blip, engine speed from before it.
+        val e = LoadEstimator()
+        repeat(10) { e.fromAirflow(7.4, 773.0) }
+        e.fromAirflow(60.0, 773.0)
+        repeat(3) { e.fromAirflow(7.4, 773.0) }
+        assertEquals(7.4 / 773.0, e.learnedPeak, 0.0001)
+    }
+
+    @Test
+    fun `the wobble of an ordinary idle stays near the bottom of the dial`() {
+        val e = LoadEstimator()
+        val seen = (0 until 60).map { e.fromAirflow(7.4 + (it % 5) * 0.15, 773.0)!!.percent }
+        assertTrue("idle reached ${seen.max()}%", seen.max() < 15.0)
+    }
+
+    @Test
+    fun `switching the engine off reads zero, not a change of source`() {
+        // The Freelander's trace: working from airflow, then the key turned.
+        val e = LoadEstimator()
+        repeat(20) { e.estimate(maf = 7.4, map = null, rpm = 773.0, intakeAirC = 20.0, throttle = 0.0) }
+        val off = e.estimate(maf = 7.4, map = null, rpm = 0.0, intakeAirC = 20.0, throttle = 0.0)!!
+        assertEquals(0.0, off.percent, 0.0)
+        assertEquals("engine not running", off.basis)
+    }
+
+    @Test
+    fun `one missed airflow reading does not swap to a different scale`() {
+        val e = LoadEstimator()
+        repeat(5) { e.estimate(7.4, 100.0, 773.0, 20.0, 0.0) }
+        assertNull(e.estimate(null, 100.0, 773.0, 20.0, 0.0))
+        repeat(12) { e.estimate(null, 100.0, 773.0, 20.0, 0.0) }
+        assertTrue(e.estimate(null, 100.0, 773.0, 20.0, 0.0)!!.basis.contains("pressure"))
     }
 
     @Test

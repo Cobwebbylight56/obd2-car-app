@@ -93,7 +93,7 @@ internal fun WarningLightsCard(warnings: WarningState?) {
  * half of the observation.
  */
 @Composable
-internal fun LiveFindingsCard(findings: List<Abnormality>) {
+internal fun LiveFindingsCard(findings: List<Abnormality>, checked: Int) {
     val active = findings.filter { it.active && !it.suppressed }
     val explained = findings.filter { it.active && it.suppressed }
     val recovered = findings.filter { !it.active }
@@ -106,6 +106,7 @@ internal fun LiveFindingsCard(findings: List<Abnormality>) {
                 active.any { it.severity == AbnormalSeverity.SERIOUS } ->
                     StatusPill("${active.size} to look at", Tone.DANGER)
                 active.isNotEmpty() -> StatusPill("${active.size} to look at", Tone.WARNING)
+                checked == 0 -> StatusPill("Not checked yet", Tone.NEUTRAL)
                 else -> StatusPill("Nothing unusual", Tone.ACCENT)
             }
         },
@@ -113,11 +114,13 @@ internal fun LiveFindingsCard(findings: List<Abnormality>) {
         Column(verticalArrangement = Arrangement.spacedBy(Space.sm)) {
             if (findings.isEmpty()) {
                 Text(
-                    "Nothing has read outside its expected range. Every parameter on the " +
-                        "dashboard is judged against what it should be under the conditions " +
-                        "at the time — a value is only flagged once it has been wrong for " +
-                        "several readings running, so a momentary blip is not treated as a " +
-                        "fault.",
+                    if (checked == 0) {
+                        "Waiting for readings. Some can only be judged with the engine running and warm."
+                    } else {
+                        "$checked reading${if (checked == 1) "" else "s"} checked so far and none " +
+                            "out of range. More are checked as the engine warms up. A reading has " +
+                            "to be wrong several times running before it's flagged."
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -214,22 +217,24 @@ internal fun LinkStatusCard(link: LinkState, onReconnect: () -> Unit) {
         is LinkState.Stalled -> Triple(
             Tone.WARNING,
             "Nothing coming back",
-            "The last reading arrived at ${clock(link.lastReadingAt)}. The connection is " +
-                "still open, which on Bluetooth means very little — walking out of range " +
-                "or leaving the car long enough for the ECU to go to sleep looks exactly " +
-                "like this. Trying to get it back.",
+            "The last reading was at ${clock(link.lastReadingAt)}. Trying to get it back.",
+        )
+        is LinkState.Waiting -> Triple(
+            Tone.WARNING,
+            "Can't reach the car",
+            "The app will look again at ${clock(link.nextTryAt)} and keep trying for half an " +
+                "hour. The gauges are showing the last readings that arrived.",
         )
         is LinkState.Recovering -> Triple(
             Tone.INFO,
             "Reconnecting",
-            "${link.step} — attempt ${link.attempt}. The gauges below are the last values " +
-                "that actually arrived, not current ones.",
+            "${link.step}. The gauges are showing the last readings that arrived, not current ones.",
         )
         is LinkState.Lost -> Triple(
             Tone.DANGER,
             "Connection lost",
-            "${link.reason}. The app has stopped trying by itself. Tap Reconnect when you " +
-                "are back at the car with the ignition on.",
+            "${link.reason} The app has stopped looking. Tap Reconnect when you're back at the " +
+                "car with the ignition on.",
         )
         else -> return
     }
@@ -253,6 +258,7 @@ internal fun LinkStatusCard(link: LinkState, onReconnect: () -> Unit) {
 
 private fun shortLabel(link: LinkState): String = when (link) {
     is LinkState.Stalled -> "Stalled"
+    is LinkState.Waiting -> "Waiting"
     is LinkState.Recovering -> "Attempt ${link.attempt}"
     is LinkState.Lost -> "Lost"
     else -> ""
