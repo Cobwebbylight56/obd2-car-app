@@ -159,6 +159,14 @@ because clearing codes destroys the only record of them — "write them down fir
 standard advice and nobody does it. Plain text on purpose: it pastes into an email or a
 message without the recipient needing this app.
 
+### Service
+**Battery and charging** checks the battery at rest, while the starter turns, and with the
+alternator charging. It only needs the adapter, so it works on any car it can plug into.
+
+**All control units** looks for faults the engine light doesn't cover, such as ABS and
+airbags, and can clear them one unit at a time. It needs CAN wiring, so roughly 2008 on, and
+only runs with the car parked and the engine off. Units that don't answer aren't listed.
+
 ### Garage — per-car history
 Every car you plug into is added automatically, identified by its VIN, and you can name
 it whatever you'll recognise. From then on the app keeps a dated record of that specific
@@ -204,10 +212,9 @@ expose, or work out why a particular adapter is misbehaving.
 
 ## What it doesn't do
 
-It implements OBD-II — the emissions-related standard every car must support. It does not
-do manufacturer-specific diagnostics: no ABS or airbag module codes, no key coding, no
-service interval resets, no coding or adaptations. Those live outside OBD-II, use
-different protocols, and differ per marque.
+It doesn't release an electronic handbrake, code keys, reset service intervals or change any
+settings in the car. Those commands belong to each manufacturer and mostly aren't published.
+There is a guide for working the Dacia Jogger's handbrake by hand.
 
 ---
 
