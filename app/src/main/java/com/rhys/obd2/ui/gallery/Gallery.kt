@@ -35,6 +35,7 @@ import com.rhys.obd2.data.BatteryTest
 import com.rhys.obd2.data.LinkState
 import com.rhys.obd2.data.ScanState
 import com.rhys.obd2.data.UnitSystem
+import com.rhys.obd2.obd.BrakeGuide
 import com.rhys.obd2.obd.CarModule
 import com.rhys.obd2.obd.ModuleAddress
 import com.rhys.obd2.obd.ModuleDtc
@@ -672,6 +673,11 @@ object Gallery {
             }
         )
         add(GalleryEntry(group = "Service", name = "parking-brake") { ParkingBrakeCard() })
+        add(
+            GalleryEntry(group = "Service", name = "parking-brake-jogger", notes = "The longest guide, fully open.") {
+                ParkingBrakeCard(openGuide = BrakeGuide.DACIA_JOGGER)
+            }
+        )
         add(
             GalleryEntry(group = "Service", name = "connection-states", notes = "Every state the driver can be left looking at.") {
                 Column(verticalArrangement = Arrangement.spacedBy(Space.md)) {

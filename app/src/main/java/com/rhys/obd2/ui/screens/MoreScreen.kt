@@ -119,7 +119,7 @@ fun MoreScreen(viewModel: ObdViewModel, onNavigate: (String) -> Unit) {
                     MenuRow(
                         Icons.Filled.Build,
                         "Service",
-                        "Check every control unit, test the battery and charging",
+                        "Check control units, test the battery, handbrake guide",
                     ) { onNavigate(Routes.SERVICE) }
                     MenuRow(
                         Icons.Filled.DirectionsCar,

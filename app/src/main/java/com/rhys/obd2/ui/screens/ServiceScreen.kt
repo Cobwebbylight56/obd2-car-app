@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -29,6 +30,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -37,6 +39,7 @@ import com.rhys.obd2.data.BatteryState
 import com.rhys.obd2.data.BatteryTest
 import com.rhys.obd2.data.ConnectionState
 import com.rhys.obd2.data.ScanState
+import com.rhys.obd2.obd.BrakeGuide
 import com.rhys.obd2.obd.CarModule
 import com.rhys.obd2.obd.ModuleDtc
 import com.rhys.obd2.ui.ObdViewModel
@@ -333,34 +336,60 @@ private fun ModuleDtc.state(): String? = when (failingNow) {
 }
 
 /**
- * Says plainly why there's no button.
+ * Guides for the cars there's a trustworthy source for, and a plain answer for the rest.
  *
- * Someone looking for this may be about to change their brake pads. What they need to know
- * is that this app can't do it, and what not to do instead.
+ * Works with nothing connected. Somebody whose handbrake is stuck on may well not have the
+ * adapter to hand.
  */
 @Composable
-internal fun ParkingBrakeCard() {
-    SectionCard(title = "Electronic parking brake", trailing = { StatusPill("Not available", Tone.NEUTRAL) }) {
+internal fun ParkingBrakeCard(openGuide: BrakeGuide? = null) {
+    var open by remember { mutableStateOf(openGuide?.car) }
+    SectionCard(title = "Electronic handbrake", subtitle = "The kind with a switch") {
         Column(verticalArrangement = Arrangement.spacedBy(Space.sm)) {
+            BrakeGuide.ALL.forEach { guide ->
+                val showing = open == guide.car
+                OutlinedButton(
+                    onClick = { open = if (showing) null else guide.car },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text(if (showing) "Close ${guide.car} guide" else "${guide.car} guide") }
+                if (showing) GuideSteps(guide)
+            }
             Text(
-                "If your handbrake is a lever on a cable, like the Freelander 1's, there's nothing to " +
-                    "release electronically.",
+                "The app can't release a handbrake itself. Every maker uses its own command, none are " +
+                    "published, and a wrong one can damage the brake motor.",
                 style = MaterialTheme.typography.bodyMedium,
             )
-            Text(
-                "On a car with a parking brake switch, the release command is the manufacturer's own and " +
-                    "isn't published. A wrong one can drive the brake motor into its stop, so this app " +
-                    "won't guess.",
-                style = MaterialTheme.typography.bodyMedium,
-            )
-            ExplainerCard(
-                tone = Tone.WARNING,
-                text = "Don't wind or press an electric caliper back by hand; it can wreck the motor. " +
-                    "Check the workshop manual first: some cars have a brake service mode you " +
-                    "can set from the driver's seat with no tool. Some also apply the brake by " +
-                    "themselves when a door opens, so keep the key away and fingers clear.",
+            Quiet(
+                "On any other car, look up the parking brake in its handbook. Never wind or press an " +
+                    "electric caliper back by hand. A lever handbrake, like the Freelander 1's, works by cable.",
             )
         }
+    }
+}
+
+@Composable
+private fun GuideSteps(guide: BrakeGuide) {
+    Column(verticalArrangement = Arrangement.spacedBy(Space.sm)) {
+        ExplainerCard(tone = Tone.WARNING, text = guide.firstWarning)
+        guide.sections.forEach { section ->
+            Text(
+                section.title,
+                style = MaterialTheme.typography.titleSmall,
+                modifier = Modifier.padding(top = Space.sm).semantics { heading() },
+            )
+            section.steps.forEachIndexed { index, step ->
+                // One item to a screen reader, so the number is read with its step.
+                Row(Modifier.semantics(mergeDescendants = true) { }) {
+                    Text("${index + 1}.", Modifier.width(Space.xl), style = MaterialTheme.typography.bodyMedium)
+                    Text(step, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+            section.note?.let { note ->
+                if (section.caution) ExplainerCard(tone = Tone.WARNING, text = note)
+                else Text(note, style = MaterialTheme.typography.bodyMedium)
+            }
+        }
+        Quiet(guide.source)
     }
 }
 
