@@ -111,6 +111,7 @@ class UdsTest {
     @Test
     fun `the search never transmits as another unit or to everyone at once`() {
         assertFalse(0x7DF in ModuleSearch.ELEVEN_BIT)
+        assertFalse(0x700 in ModuleSearch.ELEVEN_BIT)
         assertTrue(ModuleSearch.ELEVEN_BIT.none { it in 0x7E8..0x7EF })
         assertTrue(0x7E0 in ModuleSearch.ELEVEN_BIT)
         assertEquals(0x18DAF128, ModuleSearch.extendedResponse(0x18DA28F1))

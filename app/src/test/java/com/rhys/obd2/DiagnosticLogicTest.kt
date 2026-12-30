@@ -236,6 +236,27 @@ class DiagnosticLogicTest {
     }
 
     @Test
+    fun `no serious fault code is explained away by any modification`() {
+        ModificationCatalogue.all.forEach { part ->
+            part.kinds.forEach { kind ->
+                val mods = VehicleModifications(listOf(Modification(part.id, kind)))
+                // Overboost, throttle actuator, exhaust too hot, misfire.
+                listOf("P0234", "P2100", "P2101", "P2428", "P0300").forEach {
+                    assertNull("${part.id} explained $it", mods.explains(it))
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `a filter switched off in software can still block`() {
+        fun mods(kind: ModKind) = VehicleModifications(listOf(Modification("dpf", kind)))
+        assertNull(mods(ModKind.DISABLED).explains("P2463"))
+        assertNull("too much flow is a stuck valve, not a plate",
+            VehicleModifications(listOf(Modification("egr", ModKind.BLANKED))).explains("P0402"))
+    }
+
+    @Test
     fun `nothing serious is explained away by any modification`() {
         val every = ModificationCatalogue.all.map { Modification(it.id, it.kinds.first()) }
         monitor.setModifications(VehicleModifications(every))

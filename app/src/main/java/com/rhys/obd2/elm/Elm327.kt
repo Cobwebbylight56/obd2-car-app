@@ -212,6 +212,8 @@ class Elm327(
                 throw ObdTimeoutException(command)
             } finally {
                 pending = null
+                // Given up on for any reason, cancelling included: the reply may still come.
+                if (!ack.isCompleted) outOfStep = true
             }
         }
     }
@@ -255,7 +257,11 @@ class Elm327(
      */
     suspend fun initialise(onProgress: (String) -> Unit = {}): InitResult {
         onProgress("Resetting adapter")
-        val reset = runCatching { command("ATZ", RESET_TIMEOUT_MS) }.getOrElse { "" }
+        var reset = runCatching { command("ATZ", RESET_TIMEOUT_MS) }.getOrElse { "" }
+        // An adapter that was busy can swallow the reset and keep whatever it was set to.
+        if (reset.isBlank() || reset.contains("STOPPED") || reset.contains("?")) {
+            reset = runCatching { command("ATZ", RESET_TIMEOUT_MS) }.getOrElse { "" }
+        }
         adapterIdentity = reset.lines()
             .map { it.trim() }
             .lastOrNull { it.isNotEmpty() && !it.equals("ATZ", ignoreCase = true) }
@@ -495,12 +501,22 @@ class Elm327(
         }
     }
 
+    /**
+     * Changes a setting and insists on being told it worked.
+     *
+     * If the address were lost and the job carried on, the next request would go to every
+     * unit in the car instead of one.
+     */
     private suspend fun setting(command: String) {
-        if (command(command).contains("?")) {
+        val reply = command(command)
+        if (reply.contains("?")) {
             throw ModuleAccessException(
                 "This adapter doesn't support asking control units one at a time ($command). " +
                     "Many cheap copies leave it out.",
             )
+        }
+        if (!reply.contains("OK")) {
+            throw ModuleAccessException("The adapter didn't confirm a setting ($command), so the app stopped there.")
         }
     }
 
@@ -510,7 +526,13 @@ class Elm327(
         private val idDigits = if (extended) 8 else 3
         private var current: ModuleAddress? = null
 
-        /** Where a unit replies from, or null when nothing is listening on [request]. */
+        /**
+         * Where a unit replies from, or null when nothing is listening on [request].
+         *
+         * An address that more than one unit answers is a group, not a unit, and is refused:
+         * clearing "it" would clear all of them. Asked twice, because stray traffic can
+         * look like an answer once.
+         */
         suspend fun find(request: Int): ModuleAddress? {
             if (current != null || !searching) {
                 setting("ATST19")
@@ -518,13 +540,20 @@ class Elm327(
                 current = null
             }
             aim(request)
-            val reply = send(Uds.TESTER_PRESENT)
-                .firstOrNull { it.answers(0x3E) && it.from != request } ?: return null
-            if (extended && reply.from != ModuleSearch.extendedResponse(request)) return null
-            return ModuleAddress(request, reply.from, extended)
+            val from = whoAnswers(request) ?: return null
+            if (whoAnswers(request) != from) return null
+            if (extended && from != ModuleSearch.extendedResponse(request)) return null
+            return ModuleAddress(request, from, extended)
         }
 
+        private suspend fun whoAnswers(request: Int): Int? =
+            send(Uds.TESTER_PRESENT).filter { it.answers(0x3E) && it.from != request }
+                .map { it.from }.distinct().singleOrNull()
+
         private var searching = false
+
+        /** Battery voltage, which the adapter can give without disturbing the search. */
+        suspend fun volts(): String = command("ATRV")
 
         /** Asks one unit one question. Null when it did not answer. */
         suspend fun ask(address: ModuleAddress, request: String): Uds.Message? {
@@ -540,7 +569,10 @@ class Elm327(
                 searching = false
             }
             val service = request.take(2).toInt(16)
-            return Uds.answerTo(service, send(request).filter { it.from == address.response })
+            val replies = send(request).filter { it.from == address.response }
+            // When all it said was "still working on it", that is the answer, and it is not
+            // the same as silence.
+            return Uds.answerTo(service, replies) ?: replies.lastOrNull { it.negativeCode == 0x78 }
         }
 
         private suspend fun aim(request: Int) {

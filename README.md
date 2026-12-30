@@ -123,8 +123,8 @@ invented description — the same number means different things on different mar
 confident wrong answer is worse than none.
 
 Clearing codes tells you plainly what it does and doesn't do, including the part people
-get caught out by: it resets every readiness monitor, so clearing codes the day before an
-MOT will fail the test.
+get caught out by: it resets the car's own self-tests, so an empty list straight afterwards
+proves nothing until the car has been driven.
 
 ### Freeze frame
 The sensor snapshot the ECU saved at the exact moment a fault was stored. Cold or hot,

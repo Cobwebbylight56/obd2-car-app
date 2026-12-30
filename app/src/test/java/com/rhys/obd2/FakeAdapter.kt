@@ -39,6 +39,11 @@ class FakeCar(
     /** Control units by the address they listen on: reply address, then answers. */
     val modules: MutableMap<Int, Pair<Int, Map<String, String>>> = Collections.synchronizedMap(mutableMapOf())
 
+    /** Addresses several units answer at once, by who else replies. */
+    val groups: MutableMap<Int, List<Int>> = Collections.synchronizedMap(mutableMapOf())
+    /** Called as each command arrives, to pull the plug at exactly the wrong moment. */
+    @Volatile var onCommand: (String) -> Unit = {}
+
     val sent: MutableList<String> = CopyOnWriteArrayList()
     val adapters: MutableList<FakeAdapter> = CopyOnWriteArrayList()
     val current: FakeAdapter get() = adapters.last()
@@ -68,6 +73,7 @@ class FakeAdapter(private val car: FakeCar) : ObdTransport {
         val command = data.trim().uppercase()
         car.sent += command
         val body = answer(command)
+        car.onCommand(command)
         val wait = car.slow[command] ?: 1L
         scope.launch {
             delay(wait)
@@ -93,6 +99,7 @@ class FakeAdapter(private val car: FakeCar) : ObdTransport {
     }
 
     private fun module(command: String): String {
+        car.groups[header!!]?.let { all -> return all.joinToString("\r") { "%03X027E00".format(it) } }
         val (replyFrom, answers) = car.modules[header!!] ?: return "NO DATA"
         val reply = answers[command] ?: return "%03X037F%s31".format(replyFrom, command.take(2))
         return "%03X%02X%s".format(replyFrom, reply.length / 2, reply)

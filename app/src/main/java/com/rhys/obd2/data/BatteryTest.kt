@@ -11,7 +11,7 @@ package com.rhys.obd2.data
  */
 class BatteryTest(private val startedAt: Long) {
 
-    enum class Stage { RESTING, START_ENGINE, CHARGING, DONE, ENGINE_ALREADY_RUNNING, TIMED_OUT }
+    enum class Stage { RESTING, START_ENGINE, CHARGING, DID_IT_START, DONE, ENGINE_ALREADY_RUNNING, TIMED_OUT }
 
     enum class Verdict(val label: String) { GOOD("Good"), FAIR("Worth watching"), POOR("Needs attention") }
 
@@ -43,7 +43,8 @@ class BatteryTest(private val startedAt: Long) {
             }
 
             Stage.START_ENGINE -> {
-                if (volts < resting - DIP_VOLTS) {
+                // Glow plugs and headlights dip it too. Only a drop this deep is the starter.
+                if (volts < resting - DIP_VOLTS && volts < CRANKING_BELOW) {
                     lowestWhileStarting = minOf(lowestWhileStarting ?: volts, volts)
                 }
                 when {
@@ -52,7 +53,7 @@ class BatteryTest(private val startedAt: Long) {
                         lowestWhileStarting?.let { _findings += judgeStarting(it) }
                         moveTo(Stage.CHARGING, at)
                     }
-                    at - stageSince > START_TIMEOUT_MS -> finishWithoutCharging(volts, at)
+                    at - stageSince > START_TIMEOUT_MS -> finishWithoutCharging(at)
                 }
             }
 
@@ -68,22 +69,17 @@ class BatteryTest(private val startedAt: Long) {
     }
 
     /**
-     * The voltage never rose. If it dipped, the engine was cranked, so a dead alternator is
-     * a real possibility and is reported. If it never dipped, nobody turned the key.
+     * The voltage never rose. If it dipped, the engine was cranked, and whether it then
+     * started decides what that means. If it never dipped, nobody turned the key.
      */
-    private fun finishWithoutCharging(volts: Double, at: Long) {
+    private fun finishWithoutCharging(at: Long) {
         val low = lowestWhileStarting
         if (low == null) {
             moveTo(Stage.TIMED_OUT, at)
             return
         }
         _findings += judgeStarting(low)
-        _findings += Finding(
-            "Charging", volts, Verdict.POOR,
-            "The voltage never rose after the starter turned. If the engine did start, the " +
-                "alternator isn't charging. If it didn't start, ignore this line.",
-        )
-        moveTo(Stage.DONE, at)
+        moveTo(Stage.DID_IT_START, at)
     }
 
     private fun moveTo(next: Stage, at: Long) {
@@ -121,12 +117,16 @@ class BatteryTest(private val startedAt: Long) {
     }
 
     private fun judgeCharging(v: Double) = when {
-        v > 15.2 -> Finding(
+        v > 15.5 -> Finding(
             "Charging", v, Verdict.POOR,
             "Overcharging, usually the voltage regulator. It will cook the battery.",
         )
+        v > 15.2 -> Finding(
+            "Charging", v, Verdict.FAIR,
+            "On the high side. Some newer cars do this briefly in the cold. Test again once warm.",
+        )
         v >= 13.5 -> Finding("Charging", v, Verdict.GOOD, "The alternator is charging normally.")
-        v >= 13.0 -> Finding(
+        v >= 12.9 -> Finding(
             "Charging", v, Verdict.FAIR,
             "A little low. Newer cars do this on purpose to save fuel. On an older one, check " +
                 "the belt and connections, then test with the lights and fan on.",
@@ -142,14 +142,21 @@ class BatteryTest(private val startedAt: Long) {
         const val START_TIMEOUT_MS = 90_000L
         const val MIN_SAMPLES = 5
 
-        /** No battery rests this high. If it reads this, the engine is already running. */
+        /** The engine is running, or was moments ago. Either way it isn't a resting battery. */
         const val RUNNING_VOLTS = 13.2
         const val CHARGING_FROM = 12.9
         const val DIP_VOLTS = 0.7
+        const val CRANKING_BELOW = 11.5
         const val RISE_VOLTS = 0.4
 
         private val PATTERN = Regex("""\d{1,2}\.\d+""")
         private val PLAUSIBLE = 5.0..36.0
+
+        fun notCharging(volts: Double) = Finding(
+            "Charging", volts, Verdict.POOR,
+            "The voltage never rose with the engine running, so the alternator isn't charging. " +
+                "Check the belt first.",
+        )
 
         /** The number in the adapter's ATRV reply, or null when it didn't really answer. */
         fun parseVolts(raw: String): Double? =

@@ -360,7 +360,9 @@ class ObdRepository(
         scope = scope,
         borrow = { label, block ->
             val session = elm
-            if (session == null || transport?.isConnected != true) false else {
+            // Not while reconnecting either: until the car has been identified again, the
+            // results on screen may belong to a different one.
+            if (session == null || transport?.isConnected != true || recovering.get()) false else {
                 exclusive(label) { adapterLock.withLock { block(session) } }
                 true
             }

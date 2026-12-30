@@ -122,8 +122,9 @@ fun ReadinessScreen(
                 ExplainerCard(
                     tone = Tone.INFO,
                     text = "Tap Check now. Readiness monitors are the self-tests your car runs on its " +
-                        "own emissions equipment while you drive. An MOT or emissions test checks these " +
-                        "before it checks anything else.",
+                        "own emissions equipment while you drive. If some haven't finished, the car " +
+                        "hasn't fully checked itself since its codes were last cleared. A UK MOT " +
+                        "looks at the engine light rather than these.",
                 )
             }
             return@LazyColumn

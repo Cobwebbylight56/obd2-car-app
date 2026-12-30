@@ -175,6 +175,11 @@ data class CarModule(
     val faults: List<ModuleDtc> = emptyList(),
     /** False when the unit is there but would not list its faults. */
     val faultsRead: Boolean = false,
+    /**
+     * Cleared, and not driven since. An empty list then proves nothing: many checks, wheel
+     * speed for one, only run once the car moves.
+     */
+    val awaitingRetest: Boolean = false,
 ) {
     /**
      * What to call it.
@@ -198,10 +203,10 @@ object ModuleSearch {
     /**
      * 11-bit requests worth trying: the 0x700 block, which is where diagnostics live.
      *
-     * Skips 7DF, which addresses everything at once, and 7E8-7EF, which are the engine
-     * units' *replies*: transmitting on another unit's identifier can collide with it.
+     * Skips 7DF and 700, which address several units at once, and 7E8-7EF, which are the
+     * engine units' *replies*: transmitting on another unit's identifier can collide with it.
      */
-    val ELEVEN_BIT: List<Int> = (0x700..0x7F7).filter { it != 0x7DF && it !in 0x7E8..0x7EF }
+    val ELEVEN_BIT: List<Int> = (0x701..0x7F7).filter { it != 0x7DF && it !in 0x7E8..0x7EF }
 
     /** 29-bit requests: 18DAxxF1, where xx is the unit and F1 is the tester. */
     val TWENTY_NINE_BIT: List<Int> = (0x00..0xFF).filter { it != 0xF1 }.map { 0x18DA00F1 or (it shl 8) }

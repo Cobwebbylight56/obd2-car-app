@@ -370,9 +370,9 @@ object Gallery {
             GalleryEntry(group = "Containers", name = "explainer-long") {
                 ExplainerCard(
                     tone = Tone.WARNING,
-                    text = "Clearing codes resets every readiness monitor, so clearing them " +
-                        "the day before an MOT will fail the test on incomplete monitors even " +
-                        "though the original fault is gone. Read them first — clearing " +
+                    text = "Clearing codes resets every self-test the car runs on itself, so an " +
+                        "empty list straight afterwards says very little. The car needs a few " +
+                        "ordinary drives to check everything again. Read them first — clearing " +
                         "destroys the only record you have.",
                 )
             }

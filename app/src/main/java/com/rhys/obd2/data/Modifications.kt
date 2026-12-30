@@ -1,5 +1,9 @@
 package com.rhys.obd2.data
 
+import com.rhys.obd2.obd.Dtc
+import com.rhys.obd2.obd.DtcSeverity
+import com.rhys.obd2.obd.DtcStatus
+
 /**
  * What has been done to a component that the factory did not do.
  *
@@ -49,6 +53,8 @@ data class ModifiableComponent(
     val kinds: List<ModKind> = listOf(ModKind.REMOVED, ModKind.BLANKED, ModKind.DISABLED),
     /** What the app should expect to see once it has been changed. */
     val expectedInstead: String = "",
+    /** Codes only explained once the part is physically gone, not merely switched off. */
+    val onlyIfGone: Set<String> = emptySet(),
 )
 
 /** One declared change to one component on one car. */
@@ -78,7 +84,10 @@ object ModificationCatalogue {
                 "inlet manifold.",
             // Commanded EGR, EGR error, and the EGR temperature sensors.
             affectedPids = setOf(0x2C, 0x2D, 0x69, 0x6A, 0x6B),
-            affectedCodes = listOf("P040", "P0486", "P0487", "P0488", "P0489", "P0490"),
+            // P0402 is left out: too *much* flow is a valve stuck open, and a plate that is
+            // doing its job can't cause it.
+            affectedCodes = listOf("P0400", "P0401", "P0403", "P0404", "P0405", "P0406",
+                "P0407", "P0408", "P0409", "P0486", "P0487", "P0488", "P0489", "P0490"),
             expectedInstead = "EGR error will read a large constant value or nothing at all, " +
                 "and intake air temperature will run slightly cooler than standard. Neither " +
                 "is a fault on a car with the EGR blanked.",
@@ -108,8 +117,10 @@ object ModificationCatalogue {
             what = "Traps soot in the exhaust and burns it off periodically. Removed or " +
                 "gutted when regeneration fails or the filter blocks.",
             affectedPids = setOf(0x7A, 0x7B, 0x7C, 0x86, 0x87),
-            affectedCodes = listOf("P2002", "P2003", "P242", "P2452", "P2453", "P2454",
+            affectedCodes = listOf("P2002", "P2003", "P242F", "P2452", "P2453", "P2454",
                 "P2455", "P2456", "P2458", "P2459", "P2463"),
+            // Switched off in software, the filter is still there and can still block.
+            onlyIfGone = setOf("P242F", "P2458", "P2459", "P2463"),
             expectedInstead = "Differential pressure across the filter will read near zero " +
                 "and no regeneration will ever be commanded.",
         ),
@@ -282,8 +293,12 @@ data class VehicleModifications(val entries: List<Modification> = emptyList()) {
      */
     fun explains(code: String): Pair<Modification, ModifiableComponent>? {
         val normalised = code.trim().uppercase()
-        return components.firstOrNull { (_, component) ->
-            component.affectedCodes.any { normalised.startsWith(it) }
+        // The same rule as for live readings: nothing serious is explained away.
+        val severity = Dtc.describe(normalised, DtcStatus.STORED).severity
+        if (severity == DtcSeverity.CRITICAL || severity == DtcSeverity.SERIOUS) return null
+        return components.firstOrNull { (mod, component) ->
+            component.affectedCodes.any { normalised.startsWith(it) } &&
+                (normalised !in component.onlyIfGone || mod.kind == ModKind.REMOVED)
         }
     }
 

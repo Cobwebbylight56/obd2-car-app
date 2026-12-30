@@ -313,8 +313,8 @@ private fun DtcCard(dtc: Dtc, viewModel: ObdViewModel) {
                 ExplainerCard(
                     tone = Tone.NEUTRAL,
                     text = "Expected on this car: $it. That change is known to set this code, so " +
-                        "it isn't treated as a new fault. If it keeps the engine light on, " +
-                        "the car can still fail its MOT.",
+                        "it isn't treated as a new fault. Emissions equipment that is missing or " +
+                        "obviously modified can fail an MOT even with the engine light off.",
                 )
             }
 
@@ -425,9 +425,9 @@ private fun ClearDialog(onDismiss: () -> Unit, onConfirm: () -> Unit) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Text(
-                    "It also resets every emissions readiness monitor. If you have an MOT or emissions " +
-                        "test coming up, the car will need a full drive cycle afterwards or it will fail " +
-                        "on incomplete monitors.",
+                    "It also resets the car's own emissions self-tests, which take a few drives to " +
+                        "finish again. Until they have, no codes doesn't mean no faults. (A UK MOT " +
+                        "checks the engine light, not these.)",
                     style = MaterialTheme.typography.bodySmall,
                     color = Tone.WARNING.color(),
                 )

@@ -40,12 +40,20 @@ class BatteryTestTest {
     }
 
     @Test
-    fun `an alternator that never charges is reported`() {
+    fun `cranking with no charge afterwards asks rather than blames the alternator`() {
         val t = BatteryTest(0)
         t.hold(12.4, 6_000); t.hold(9.9, 1_000)
         t.hold(12.2, BatteryTest.START_TIMEOUT_MS + 1_000)
-        assertEquals(Stage.DONE, t.stage)
-        assertEquals(Verdict.POOR, t.verdict("Charging"))
+        // It dipped and never rose. Only the driver knows whether the engine caught.
+        assertEquals(Stage.DID_IT_START, t.stage)
+        assertTrue(t.findings.none { it.name == "Charging" })
+    }
+
+    @Test
+    fun `glow plugs are not mistaken for the starter`() {
+        val t = BatteryTest(0)
+        t.hold(12.6, 6_000); t.hold(11.7, 5_000); t.hold(14.0, 11_000)
+        assertNull(t.lowestWhileStarting)
     }
 
     @Test

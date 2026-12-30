@@ -58,6 +58,8 @@ fun ServiceScreen(viewModel: ObdViewModel, onBack: () -> Unit) {
     val idle = connected && !scan.running && !battery.running
 
     var clearing by remember { mutableStateOf<CarModule?>(null) }
+    var confirmBattery by remember { mutableStateOf(false) }
+    var confirmScan by remember { mutableStateOf(false) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(horizontal = Space.lg),
@@ -79,7 +81,8 @@ fun ServiceScreen(viewModel: ObdViewModel, onBack: () -> Unit) {
             BatteryTestCard(
                 state = battery,
                 canStart = idle,
-                onStart = { viewModel.service.startBatteryTest() },
+                onStart = { confirmBattery = true },
+                onAnswer = { viewModel.service.answerDidItStart(it) },
                 onStop = { viewModel.service.cancel() },
             )
         }
@@ -87,13 +90,33 @@ fun ServiceScreen(viewModel: ObdViewModel, onBack: () -> Unit) {
             ControlUnitsCard(
                 state = scan,
                 canStart = idle,
-                onStart = { viewModel.service.startScan() },
+                onStart = { confirmScan = true },
                 onStop = { viewModel.service.cancel() },
                 onClear = { clearing = it },
             )
         }
         item { ParkingBrakeCard() }
         item { Spacer(Modifier.height(Space.scrollFooter)) }
+    }
+
+    if (confirmBattery) {
+        ReadyDialog(
+            title = "Before you start",
+            text = "This will ask you to start the engine.\n\n" +
+                "Sit in the driver's seat. Parking brake on, in neutral or Park, foot on the brake. " +
+                "Nobody leaning into the car, and not in a closed garage.",
+            onDismiss = { confirmBattery = false },
+            onReady = { confirmBattery = false; viewModel.service.startBatteryTest() },
+        )
+    }
+    if (confirmScan) {
+        ReadyDialog(
+            title = "Is the car parked?",
+            text = "Parking brake on, engine off, ignition on, and not in traffic. Leave it like that until " +
+                "the scan finishes. A warning light or two may come on meanwhile.",
+            onDismiss = { confirmScan = false },
+            onReady = { confirmScan = false; viewModel.service.startScan() },
+        )
     }
 
     clearing?.let { module ->
@@ -119,7 +142,13 @@ fun ServiceScreen(viewModel: ObdViewModel, onBack: () -> Unit) {
 }
 
 @Composable
-internal fun BatteryTestCard(state: BatteryState, canStart: Boolean, onStart: () -> Unit, onStop: () -> Unit) {
+internal fun BatteryTestCard(
+    state: BatteryState,
+    canStart: Boolean,
+    onStart: () -> Unit,
+    onStop: () -> Unit,
+    onAnswer: (started: Boolean) -> Unit = {},
+) {
     val finished = !state.running && state.stage == BatteryTest.Stage.DONE
     SectionCard(
         title = "Battery and charging",
@@ -149,16 +178,21 @@ internal fun BatteryTestCard(state: BatteryState, canStart: Boolean, onStart: ()
                 )
             }
             if (finished && state.findings.none { it.name == "Starting" }) {
-                Quiet("The starter's dip was too quick for this adapter to catch, so that part isn't judged.")
+                Quiet("The adapter didn't catch a clear dip from the starter, so that part isn't judged.")
             }
             if (finished) {
                 Quiet("Cheap adapters can read a few tenths of a volt out. Check with a multimeter before buying parts.")
             }
             state.problem?.let { ExplainerCard(tone = Tone.WARNING, text = it) }
-            if (state.running) {
-                OutlinedButton(onClick = onStop, modifier = Modifier.fillMaxWidth()) { Text("Stop") }
-            } else {
-                Button(onClick = onStart, enabled = canStart, modifier = Modifier.fillMaxWidth()) {
+            when {
+                state.running ->
+                    OutlinedButton(onClick = onStop, modifier = Modifier.fillMaxWidth()) { Text("Stop") }
+                state.stage == BatteryTest.Stage.DID_IT_START ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(Space.sm)) {
+                        OutlinedButton(onClick = { onAnswer(true) }, modifier = Modifier.weight(1f)) { Text("It started") }
+                        OutlinedButton(onClick = { onAnswer(false) }, modifier = Modifier.weight(1f)) { Text("It didn't") }
+                    }
+                else -> Button(onClick = onStart, enabled = canStart, modifier = Modifier.fillMaxWidth()) {
                     Text(if (finished) "Test again" else "Test battery")
                 }
             }
@@ -175,7 +209,8 @@ private fun batteryPrompt(state: BatteryState): String = when {
     }
     state.stage == BatteryTest.Stage.DONE -> "Finished."
     state.stage == BatteryTest.Stage.ENGINE_ALREADY_RUNNING ->
-        "The engine looks to be running already. Switch it off, wait a minute, then test again."
+        "The engine is running, or was a moment ago. Leave it switched off for a while, then test again."
+    state.stage == BatteryTest.Stage.DID_IT_START -> "The voltage never rose. Did the engine start?"
     state.stage == BatteryTest.Stage.TIMED_OUT -> "The engine wasn't started, so only the resting voltage was checked."
     else ->
         "Checks the battery at rest, while the starter turns, and with the alternator charging. " +
@@ -208,7 +243,10 @@ internal fun ControlUnitsCard(
             if (state.running) {
                 Text(state.step, style = MaterialTheme.typography.bodyMedium)
                 LinearProgressIndicator(progress = { state.progress }, modifier = Modifier.fillMaxWidth())
-                Quiet("Leave the ignition on and the engine off. The gauges pause until this is done.")
+                Quiet(
+                    if (state.canStop) "Leave the ignition on and the engine off. The gauges pause until this is done."
+                    else "This can't be stopped once it's sent. Leave the ignition on.",
+                )
             } else if (!finished) {
                 Text(
                     "Looks for faults the engine light doesn't cover. Works on cars from about 2008 on; " +
@@ -235,7 +273,9 @@ internal fun ControlUnitsCard(
             }
 
             if (state.running) {
-                OutlinedButton(onClick = onStop, modifier = Modifier.fillMaxWidth()) { Text("Stop") }
+                if (state.canStop) {
+                    OutlinedButton(onClick = onStop, modifier = Modifier.fillMaxWidth()) { Text("Stop") }
+                }
             } else {
                 Button(onClick = onStart, enabled = canStart, modifier = Modifier.fillMaxWidth()) {
                     Text(if (finished) "Scan again" else "Scan control units")
@@ -255,9 +295,13 @@ private fun ModuleRow(module: CarModule, canClear: Boolean, onClear: () -> Unit)
             }
             when {
                 !module.faultsRead -> StatusPill("Wouldn't say", Tone.NEUTRAL)
+                module.awaitingRetest -> StatusPill("Cleared, not retested", Tone.NEUTRAL)
                 module.faults.isEmpty() -> StatusPill("No faults", Tone.ACCENT)
                 else -> StatusPill("${module.faults.size} fault${if (module.faults.size == 1) "" else "s"}", Tone.WARNING)
             }
+        }
+        if (module.awaitingRetest) {
+            Quiet("Some checks only run once the car moves. Drive, see that the warning light stays out, then scan again.")
         }
         module.faults.forEach { fault ->
             Text(
@@ -304,10 +348,22 @@ internal fun ParkingBrakeCard() {
                 tone = Tone.WARNING,
                 text = "Don't wind or press an electric caliper back by hand; it can wreck the motor. " +
                     "Check the workshop manual first: some cars have a brake service mode you " +
-                    "can set from the driver's seat with no tool.",
+                    "can set from the driver's seat with no tool. Some also apply the brake by " +
+                    "themselves when a door opens, so keep the key away and fingers clear.",
             )
         }
     }
+}
+
+@Composable
+private fun ReadyDialog(title: String, text: String, onDismiss: () -> Unit, onReady: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = { Text(text) },
+        confirmButton = { TextButton(onClick = onReady) { Text("Ready") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Not yet") } },
+    )
 }
 
 @Composable

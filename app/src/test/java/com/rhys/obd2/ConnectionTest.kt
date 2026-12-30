@@ -283,6 +283,77 @@ class ConnectionTest {
         assertEquals("sent once only", 1, car.sent.count { it == "14FFFFFF" })
     }
 
+    private suspend fun scanned() {
+        canCar()
+        car.replies["010C"] = listOf("410C0000")
+        connect()
+        repo.service.startScan()
+        eventually("finished", 20_000) { repo.service.scan.value.finishedAt != null }
+    }
+
+    @Test
+    fun `an address several units share is never listed, so it can't be cleared`() = runBlocking {
+        car.groups[0x710] = listOf(0x77A, 0x77B, 0x77C)
+        scanned()
+        assertEquals(listOf(0x760), repo.service.scan.value.modules.map { it.address.request })
+    }
+
+    @Test
+    fun `stopping a scan half way leaves the gauges working`() = runBlocking {
+        canCar()
+        car.replies["010C"] = listOf("410C0000")
+        connect()
+        repo.service.startScan()
+        eventually("under way", 10_000) { car.sent.any { it == "ATSH720" } }
+        repo.service.cancel()
+        assertFalse(repo.service.scan.value.running)
+        car.replies["010C"] = listOf("410C0C80")
+        eventually("gauges back") { reading(0x0C) == 800.0 }
+    }
+
+    @Test
+    fun `starting the engine stops the scan`() = runBlocking {
+        canCar()
+        car.volts = "12.4V"
+        car.replies["010C"] = listOf("410C0000")
+        connect()
+        repo.service.startScan()
+        eventually("under way", 10_000) { car.sent.any { it == "ATSH720" } }
+        car.volts = "14.2V"
+        eventually("stopped") { repo.service.scan.value.problem?.contains("started") == true }
+        assertNull(repo.service.scan.value.finishedAt)
+    }
+
+    @Test
+    fun `losing the connection mid clear says the result is unknown`() = runBlocking {
+        scanned()
+        car.onCommand = { if (it == "14FFFFFF") { car.onCommand = {}; car.current.drop() } }
+        repo.service.clear(repo.service.scan.value.modules.single())
+        eventually("told", 20_000) { repo.service.scan.value.problem?.contains("may or may not") == true }
+        assertEquals("never sent again", 1, car.sent.count { it == "14FFFFFF" })
+        eventually("filed") { history().any { it.title.contains("result unknown") } }
+    }
+
+    @Test
+    fun `a cleared unit is not called fault free until it has been driven`() = runBlocking {
+        scanned()
+        val (reply, answers) = car.modules.getValue(0x760)
+        car.onCommand = { if (it == "14FFFFFF") car.modules[0x760] = reply to (answers + ("19028D" to "5902FF")) }
+        repo.service.clear(repo.service.scan.value.modules.single())
+        eventually("cleared") { repo.service.scan.value.modules.single().awaitingRetest }
+        assertNull(repo.service.scan.value.problem)
+    }
+
+    @Test
+    fun `a different unit at the same address is not cleared`() = runBlocking {
+        scanned()
+        val (reply, answers) = car.modules.getValue(0x760)
+        car.modules[0x760] = reply to (answers + ("22F187" to "62F187414243"))
+        repo.service.clear(repo.service.scan.value.modules.single())
+        eventually("refused") { repo.service.scan.value.problem?.contains("nothing was cleared") == true }
+        assertFalse("14FFFFFF" in car.sent)
+    }
+
     @Test
     fun `older wiring is told plainly that a full scan can't be done`() = runBlocking {
         car.replies["010C"] = listOf("410C0000")
