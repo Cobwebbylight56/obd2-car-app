@@ -377,16 +377,17 @@ private fun GuideSteps(guide: BrakeGuide) {
                 style = MaterialTheme.typography.titleSmall,
                 modifier = Modifier.padding(top = Space.sm).semantics { heading() },
             )
+            // Before the steps. A warning read after the brake is off is too late.
+            section.note?.let { note ->
+                if (section.caution) ExplainerCard(tone = Tone.WARNING, text = note)
+                else Text(note, style = MaterialTheme.typography.bodyMedium)
+            }
             section.steps.forEachIndexed { index, step ->
                 // One item to a screen reader, so the number is read with its step.
                 Row(Modifier.semantics(mergeDescendants = true) { }) {
                     Text("${index + 1}.", Modifier.width(Space.xl), style = MaterialTheme.typography.bodyMedium)
                     Text(step, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
                 }
-            }
-            section.note?.let { note ->
-                if (section.caution) ExplainerCard(tone = Tone.WARNING, text = note)
-                else Text(note, style = MaterialTheme.typography.bodyMedium)
             }
         }
         Quiet(guide.source)

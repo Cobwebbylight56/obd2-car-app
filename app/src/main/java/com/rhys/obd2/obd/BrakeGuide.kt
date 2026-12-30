@@ -32,46 +32,74 @@ data class BrakeGuide(
          */
         val DACIA_JOGGER = BrakeGuide(
             car = "Dacia Jogger",
-            source = "Steps are from Dacia's online Jogger handbook. Yours may differ slightly by version.",
-            firstWarning = "It can put itself back on: when you switch off, undo your seat belt, open the " +
-                "driver's door or select P. Released doesn't mean it will stay released.",
+            source = "For Joggers with a handbrake switch, not a lever. Steps are from Dacia's online handbook, " +
+                "which differs a little by model year, so check the one for your car. The advice on " +
+                "chocks and rear brake work is ours.",
+            firstWarning = "The car can roll as soon as this brake is off. Use level ground, chock the wheels and " +
+                "keep people clear. The brake can also put itself back on when you switch off, undo your " +
+                "seat belt, open the driver's door or select P, so keep hands away from it.",
             sections = listOf(
                 Section(
                     title = "Release it",
                     steps = listOf(
                         "Turn the ignition on. With a start button, press it without touching the pedals.",
-                        "Press the brake pedal.",
-                        "Press the handbrake switch. The lights on the switch and the dashboard go out.",
+                        "Keep your foot on the brake and press the handbrake switch down. Don't pull it: " +
+                            "pulling puts the brake on.",
+                        "Check the lights on the switch and dashboard have gone out.",
+                    ),
+                ),
+                Section(
+                    title = "Put it back on",
+                    note = "Always check before you get out. It doesn't come on by itself if the engine stalls or " +
+                        "Stop & Start cuts in. A beep and \"WARNING: Apply Parking Brake\" mean it's off.",
+                    caution = true,
+                    steps = listOf(
+                        "With the car stopped, pull the handbrake switch and let go.",
+                        "Check the lights on the switch and dashboard come on.",
                     ),
                 ),
                 Section(
                     title = "Leave it off when parked",
+                    note = "Only the gearbox holds the car this way. Dacia describes it for freezing weather, when " +
+                        "the brake could stick on. Do it only on level ground with the wheels chocked. " +
+                        "The car may beep to say the brake is off.",
+                    caution = true,
                     steps = listOf(
                         "Put it in gear, or in P.",
                         "Switch the engine off, undo your seat belt and open the driver's door.",
                         "Release the handbrake as above. If it goes back on by itself, release it again.",
                     ),
-                    note = "Only the gearbox is holding the car now. Use level ground and chock the wheels. " +
-                        "Dacia suggests this for freezing weather, when the brake could stick on.",
-                    caution = true,
                 ),
                 Section(
                     title = "Before it's towed",
-                    steps = listOf(
-                        "Put it in neutral, or N.",
-                        "Turn the ignition on, undo the driver's belt and open the driver's door.",
-                        "Press the brake pedal and release the handbrake.",
-                        "Close the door and don't lock the car. On a hybrid, wait a minute.",
-                    ),
-                    note = "Nothing is holding the car after this. Read the towing page in the handbook first: " +
-                        "how far and how fast depends on the gearbox.",
+                    note = "Nothing holds the car after this. Automatic or hybrid: have it carried on a trailer or " +
+                        "flatbed, unless the handbook for your exact car says it can be towed on its " +
+                        "wheels. Any Jogger: Dacia advises no more than 16 mph. With the engine off, the " +
+                        "brakes and steering are much heavier.",
                     caution = true,
+                    steps = listOf(
+                        "Chock the wheels, or have the car secured to the recovery vehicle.",
+                        "Turn the ignition on. With a start button, hold it for about two seconds without " +
+                            "touching the pedals.",
+                        "Keep your foot on the brake and select neutral, or N. In an automatic this can " +
+                            "release the handbrake straight away.",
+                        "Undo the driver's belt and open the driver's door. If the handbrake light is still " +
+                            "on, press the brake pedal and release the handbrake.",
+                        "Close the door and don't lock the car. Leave the key in the ignition, or the key " +
+                            "card in the car, or the steering can lock. On a hybrid, wait about a minute.",
+                        "Afterwards, put the handbrake on and select first gear or P. If you used a start " +
+                            "button, hold it for more than two seconds without touching the brake, or the " +
+                            "battery can go flat.",
+                    ),
                 ),
                 Section(
-                    title = "If it won't release",
-                    note = "\"Check Parking Brake\" or \"WARNING: Braking System\" on the dashboard means a fault " +
-                        "for a Dacia dealer. With a flat battery, charge it first: the handbook gives no way to " +
-                        "release this brake by hand.",
+                    title = "If there's a warning, or it won't release",
+                    note = "\"WARNING: Braking System\" means stop as soon as it's safe. For that, \"Check battery\" or " +
+                        "\"Electric System Failure\", put the car in first gear or P, or pull the handbrake " +
+                        "switch for about 10 seconds. Chock the wheels on a slope, then call a Dacia dealer. " +
+                        "\"Check Parking Brake\" also means a dealer straight away. The handbook gives no " +
+                        "way to release this brake without the switch.",
+                    caution = true,
                 ),
                 Section(
                     title = "Working on the rear brakes",
