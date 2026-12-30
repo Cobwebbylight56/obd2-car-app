@@ -146,6 +146,9 @@ class Garage(private val context: Context) {
         return vehicle
     }
 
+    /** Whether what the car says about itself matches a car already known. */
+    fun isSameCar(known: Vehicle, info: VehicleInfo): Boolean = identityKey(info, null) == known.key
+
     private fun identityKey(info: VehicleInfo?, adapterAddress: String?): String {
         info?.vin?.takeIf { it.isNotBlank() }?.let { return "vin-${sanitise(it)}" }
         info?.calibrationIds?.firstOrNull()?.takeIf { it.isNotBlank() }

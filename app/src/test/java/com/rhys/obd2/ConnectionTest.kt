@@ -15,6 +15,7 @@ import com.rhys.obd2.transport.AdapterKind
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.After
@@ -191,6 +192,106 @@ class ConnectionTest {
     }
 
     @Test
+    fun `a sleeping car is not given a clean bill of health`() = runBlocking {
+        connect()
+        car.asleep = true
+        assertNull(repo.refreshDtcs())
+        assertTrue(repo.codeReadFailed.value)
+        assertNull(repo.dtcs.value)
+        val cleared = repo.clearDtcs()
+        assertFalse(cleared.message, cleared.success)
+        assertTrue(history().any { it.title == "Clear sent, result unknown" })
+    }
+
+    @Test
+    fun `losing the link while reading codes is not reported as no codes`() = runBlocking {
+        connect()
+        car.slow["03"] = 2_000
+        car.onCommand = { if (it == "03") car.current.drop() }
+        assertNull(repo.refreshDtcs())
+        assertNull(repo.dtcs.value)
+    }
+
+    @Test
+    fun `an empty list the car stands by is reported as no codes`() = runBlocking {
+        connect()
+        assertEquals(0, repo.refreshDtcs()!!.total)
+        assertFalse(repo.codeReadFailed.value)
+    }
+
+    @Test
+    fun `turning the key off is not a dead alternator`() = runBlocking {
+        connect()
+        eventually("running") { reading(0x0C) == 800.0 }
+        car.asleep = true
+        car.volts = "12.5V"
+        delay(2_500)
+        assertTrue(repo.findings.value.toString(), repo.findings.value.isEmpty())
+    }
+
+    @Test
+    fun `a temperature that turns to padding is not an overheating engine`() = runBlocking {
+        connect()
+        eventually("normal") { reading(0x05) == 84.0 }
+        car.replies["0105"] = listOf("4105FF")
+        val before = car.sent.size
+        eventually("asked again") { car.sent.drop(before).count { it == "0105" } >= 4 }
+        assertEquals(84.0, reading(0x05)!!, 0.0)
+        assertTrue(repo.findings.value.isEmpty())
+    }
+
+    @Test
+    fun `a unit with nothing to say does not switch the engine light on`() = runBlocking {
+        car.replies["0101"] = listOf("4101FFFFFFFF", "410100070000")
+        connect()
+        eventually("checked") { repo.warnings.value != null }
+        assertFalse(repo.warnings.value!!.milOn)
+        assertEquals(0, repo.warnings.value!!.storedCount)
+    }
+
+    @Test
+    fun `the engine's speed is shown, not the gearbox's zero`() = runBlocking {
+        car.replies["010C"] = listOf("410C0000", "410C0C80")
+        connect()
+        eventually("engine speed") { reading(0x0C) == 800.0 }
+    }
+
+    @Test
+    fun `a car that won't give its VIN after reconnecting is still the same car`() = runBlocking {
+        connect()
+        val key = repo.currentVehicle.value!!.key
+        car.replies.remove("0902")
+        car.current.drop()
+        eventually("reopened") { car.adapters.size >= 2 && repo.link.value is LinkState.Live }
+        delay(400)
+        assertEquals(key, repo.currentVehicle.value!!.key)
+        assertEquals(1, repo.garage.vehicles.value.size)
+    }
+
+    @Test
+    fun `a different car on the same adapter is noticed`() = runBlocking {
+        connect()
+        val key = repo.currentVehicle.value!!.key
+        car.replies["0902"] = listOf("490201" + "SALLNABB13A123456".map { "%02X".format(it.code) }.joinToString(""))
+        car.current.drop()
+        eventually("new car") { repo.currentVehicle.value?.key?.let { it != key } == true }
+    }
+
+    @Test
+    fun `giving up while connecting lets go of the adapter`() = runBlocking {
+        car.slow["0100"] = 1_500
+        val attempt = CoroutineScope(Dispatchers.Default).launch { repo.connect(adapter) }
+        eventually("setting up") { "0100" in car.sent }
+        attempt.cancel()
+        repo.disconnect()
+        attempt.join()
+        delay(200)
+        assertFalse(car.current.isConnected)
+        assertFalse(repo.isConnected)
+        assertEquals(ConnectionState.Disconnected, repo.connectionState.value)
+    }
+
+    @Test
     fun `padding is never shown or judged as a reading`() = runBlocking {
         // 5C, oil temperature, answering FF: 215 degrees if you believe it.
         car.replies["0100"] = listOf("410018180001")
@@ -238,6 +339,16 @@ class ConnectionTest {
         repo.service.startScan()
         eventually("refused") { repo.service.scan.value.problem != null }
         assertTrue(repo.service.scan.value.problem!!.contains("engine off"))
+        assertFalse(car.sent.any { it.startsWith("ATSH") })
+    }
+
+    @Test
+    fun `one unit reporting nothing does not prove the engine is off`() = runBlocking {
+        canCar()
+        car.replies["010C"] = listOf("410C0000", "410C0C80")
+        connect()
+        repo.service.startScan()
+        eventually("refused") { repo.service.scan.value.problem?.contains("engine off") == true }
         assertFalse(car.sent.any { it.startsWith("ATSH") })
     }
 

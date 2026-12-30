@@ -204,6 +204,13 @@ class AbnormalReadingMonitor(private val clock: () -> Long = System::currentTime
         if (diesel) forget(PID_MAP)
     }
 
+    /** The car stopped saying how fast the engine is turning, so nobody knows if it is. */
+    @Synchronized
+    fun engineUnknown() {
+        context = context.copy(rpm = null)
+        pendingRaise.clear()
+    }
+
     /** Drops a reading the car turned out not to have, so it can't sit there as a fault. */
     @Synchronized
     fun forget(pid: Int) {
@@ -415,7 +422,9 @@ class AbnormalReadingMonitor(private val clock: () -> Long = System::currentTime
     // engine off, a perfectly healthy battery reads about 12.4 V and would look like a fault.
     private fun charging(pid: Int, value: Double): Judgement {
         // Until the engine speed is known there is no telling which rule applies.
-        if (context.rpm == null) return Judgement.NotNow
+        // An old one won't do: with the key just turned off the adapter still reports the
+        // battery, and judging that as a running engine filed a dead alternator every time.
+        if (context.rpm == null || clock() - lastRpmAt > MAX_RPM_AGE_MS) return Judgement.NotNow
         val found = when {
         !context.running -> when {
             value < 11.8 -> flag(
@@ -643,6 +652,9 @@ class AbnormalReadingMonitor(private val clock: () -> Long = System::currentTime
     )
 
     companion object {
+        /** How old the engine speed can be and still say whether the engine is running. */
+        private const val MAX_RPM_AGE_MS = 5_000L
+
         /** Longest gap between engine speed readings still counted as running time. */
         private const val MAX_GAP_MS = 30_000L
 

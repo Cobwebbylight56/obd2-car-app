@@ -31,6 +31,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -163,6 +164,13 @@ class ObdRepository(
     /** The adapter in use, so recovery reopens this one and not merely the last one saved. */
     @Volatile
     private var device: AdapterDevice? = null
+
+    /** A connection still being made, so that giving up on it can close it. */
+    @Volatile
+    private var opening: ObdTransport? = null
+
+    /** Goes up whenever the connection is dropped or replaced, so a late one knows it is late. */
+    private val generation = AtomicInteger(0)
 
     /**
      * Guards the adapter against interleaved use. The polling loop takes this for each
@@ -377,8 +385,10 @@ class ObdRepository(
 
     suspend fun connect(device: AdapterDevice) {
         disconnect()
+        val mine = generation.get()
         this.device = device
-        if (openLink(device) { _connectionState.value = it }) begin(device)
+        val opened = openLink(device) { if (generation.get() == mine) _connectionState.value = it }
+        if (opened && generation.get() == mine) begin(device)
     }
 
     /**
@@ -389,6 +399,7 @@ class ObdRepository(
      * something that reset all of that is how it used to cancel itself half way through.
      */
     private suspend fun openLink(device: AdapterDevice, report: (ConnectionState) -> Unit): Boolean {
+        val mine = generation.get()
         report(ConnectionState.Connecting("Opening ${device.name}"))
         val onStep = { step: String -> report(ConnectionState.Connecting(step)) }
 
@@ -402,6 +413,8 @@ class ObdRepository(
             }
             AdapterKind.DEMO -> DemoTransport()
         }
+
+        opening = newTransport
 
         // A backstop over the whole opening phase. Each transport bounds its own attempts,
         // but a stall anywhere in here used to leave the UI on "Opening" with no timeout and
@@ -429,7 +442,11 @@ class ObdRepository(
         val session = Elm327(newTransport, scope)
         val init = try {
             session.start()
-            adapterLock.withLock { session.initialise(onStep) }
+            adapterLock.withLock { session.initialise(onStep) }.also {
+                // Setting up shrugs off individual failures, being cancelled among them.
+                currentCoroutineContext().ensureActive()
+                if (generation.get() != mine) throw CancellationException("Replaced by a newer connection")
+            }
         } catch (e: CancellationException) {
             session.stop()
             newTransport.close()
@@ -446,6 +463,7 @@ class ObdRepository(
         // Published only once it is set up, so nothing else can use it half configured.
         transport = newTransport
         elm = session
+        opening = null
         settings.lastDevice = Settings.SavedDevice(device.name, device.address, device.kind)
 
         if (!init.success) {
@@ -529,14 +547,17 @@ class ObdRepository(
     }
 
     fun disconnect() {
+        generation.incrementAndGet()
+        device = null
         listOf(pollJob, watchJob, identifyJob, recoveryJob).forEach { it?.cancel() }
         pollJob = null
         watchJob = null
         identifyJob = null
         recoveryJob = null
         recovering.set(false)
+        opening?.close()
+        opening = null
         closeLink()
-        device = null
         forgetTheCar()
         _pollRate.value = 0.0
         _link.value = LinkState.Idle
@@ -614,6 +635,7 @@ class ObdRepository(
             }
         }
 
+        if (elm !== session) return
         // Nothing came back. That is "don't know", and publishing it as an answer labelled
         // every gauge "not reported by this car".
         if (supported.isEmpty()) return
@@ -686,7 +708,8 @@ class ObdRepository(
                     samples++
                 }
                 // Answered by the adapter itself, so it costs the car's network nothing.
-                if (!live || pass % 4 == 0) readAdapterVoltage(session)
+                // On the passes that also ask for engine speed, which decides what it means.
+                if (!live || pass % 4 == 2) readAdapterVoltage(session)
                 // The engine light, checked without being asked.
                 checkWarningLights(session)
             } catch (e: CancellationException) {
@@ -759,11 +782,15 @@ class ObdRepository(
      * would have noticed.
      */
     private suspend fun watchLoop() {
+        var lastTick = System.currentTimeMillis()
         while (currentCoroutineContext().isActive) {
             delay(timing.checkEveryMs)
+            val now = System.currentTimeMillis()
+            // The phone was asleep, not the car. Give it a fair chance to answer first.
+            if (now - lastTick > timing.checkEveryMs + SLEPT_MS) lastGoodRead = now
+            lastTick = now
             if (recovering.get()) continue
 
-            val now = System.currentTimeMillis()
             val connected = transport?.isConnected == true
             if (connected && (exclusiveDepth.get() > 0 || pace == Pace.PAUSED)) {
                 // Something else is using the adapter, so silence means nothing. The clock
@@ -871,15 +898,21 @@ class ObdRepository(
      * and carrying on would file one car's faults under the other.
      */
     private suspend fun confirmSameCar(target: AdapterDevice) {
-        val before = _currentVehicle.value
-        refreshVehicleInfo()
-        val now = identify(target)
-        if (before != null && now.key != before.key) {
-            forgetTheCar()
-            discoverSupportedPids()
-            refreshVehicleInfo()
+        val before = _currentVehicle.value ?: return learnTheCar(target)
+        val info = refreshVehicleInfo()
+        // Only a different answer means a different car. Not getting one, or getting less of
+        // one than before, is an ordinary thing for a car that has only just woken up.
+        val calibration = info?.calibrationIds?.firstOrNull { it.isNotBlank() }
+        val different = when {
+            info == null || identityReadFailed -> false
+            before.vin != null -> info.vin != null && info.vin != before.vin
+            info.vin != null || calibration != null -> !garage.isSameCar(before, info)
+            else -> false
         }
-        adopt(now)
+        if (different) {
+            forgetTheCar()
+            learnTheCar(target)
+        }
     }
 
     /**
@@ -901,18 +934,18 @@ class ObdRepository(
     }
 
     /** Starts trying again now, without waiting for the app to get round to it. */
-    fun reconnect() {
+    fun reconnect(reason: String = "Reconnect was tapped.") {
         if (device == null) return
         scope.launch {
             recoveryJob?.cancelAndJoin()
             if (watchJob?.isActive != true) return@launch
-            startRecovery("Reconnect was tapped.")
+            startRecovery(reason)
         }
     }
 
     /** The app is back on screen. If it had stopped looking for the car, look now. */
     fun onAppVisible() {
-        if (_link.value is LinkState.Lost || _link.value is LinkState.Waiting) reconnect()
+        if (_link.value is LinkState.Lost || _link.value is LinkState.Waiting) reconnect("The app was opened again.")
     }
 
     // ---------------------------------------------------------------------------------
@@ -1018,6 +1051,9 @@ class ObdRepository(
         }
 
         if (!result.isSuccess) {
+            // Without it nobody knows whether the engine is running, and guessing is what
+            // turned an ordinary key-off into a dead alternator.
+            if (pidId == PID_RPM) abnormalMonitor.engineUnknown()
             if (result.error == ObdError.NOT_CONNECTED) return
             // NO_DATA on a PID the car claimed to support means it over-reported.
             // Retire it after a few tries rather than burning bandwidth forever.
@@ -1064,13 +1100,22 @@ class ObdRepository(
             }
             // Never yet anything but full scale, so there is no reason to believe this one.
             // Judging it anyway put a 215 °C oil temperature in a car's permanent history.
-            if (pidId !in seenReal) return
+            // Nor for a temperature, ever: full scale there is a couple of hundred degrees.
+            if (pidId !in seenReal || pidId in TEMPERATURES) return
         } else {
             saturatedCounts.remove(pidId)
             seenReal += pidId
         }
 
-        val readings = definition.decode(result.data)
+        // More than one unit can report these, and the gearbox's zero isn't the engine's speed.
+        val data = if (pidId == PID_RPM || pidId == PID_SPEED) {
+            ObdParser.parsePerEcu(result.raw, 0x01, pidId)
+                .filterNot { reply -> reply.all { it == 0xFF } }
+                .maxByOrNull { reply -> reply.fold(0) { a, b -> a * 256 + b } } ?: result.data
+        } else {
+            result.data
+        }
+        val readings = definition.decode(data)
         if (readings.isEmpty()) return
 
         // The odometer is worth keeping outside the car, because the car keeps no history
@@ -1105,7 +1150,7 @@ class ObdRepository(
         // the parameter, or it advertised it and answers nothing but padding.
         if (pidId == PID_LOAD) checkLoadIsPlausible(readings.first().value)
 
-        if (realLoadMissing() && pidId in LOAD_INPUTS) {
+        if (realLoadMissing() && drivesLoadEstimate(pidId, readings.first().value, now)) {
             updateLoadEstimate(now)
         }
     }
@@ -1267,6 +1312,25 @@ class ObdRepository(
      * gauge, or there is no way to tell which is on screen — and this one carries caveats
      * the ECU's own figure does not.
      */
+    /**
+     * Whether this reading should move the load figure.
+     *
+     * Once per measurement of whatever it is being worked out from. Working it out again on
+     * every reading counted one mismatched pair several times over, which was enough to get
+     * past the filter meant to ignore it.
+     */
+    private fun drivesLoadEstimate(pidId: Int, value: Double, now: Long): Boolean {
+        fun fresh(pid: Int) = _liveData.value[pid]?.let { now - it.timestamp < LOAD_INPUT_MAX_AGE_MS } == true
+        return when (pidId) {
+            PID_MAF -> true
+            PID_MAP -> !fresh(PID_MAF)
+            PID_THROTTLE -> !fresh(PID_MAF) && !fresh(PID_MAP)
+            // The engine stopping is news in its own right.
+            PID_RPM -> value < MIN_RUNNING_RPM
+            else -> false
+        }
+    }
+
     private fun updateLoadEstimate(now: Long) {
         // Only readings from the last few seconds. Dividing a live engine speed into an
         // airflow figure from before the screen was changed made load fall as revs rose.
@@ -1354,11 +1418,22 @@ class ObdRepository(
     // ---------------------------------------------------------------------------------
 
     suspend fun refreshDtcs(): DtcSnapshot? {
-        val session = elm ?: return null
+        val session = elm
+        if (session == null) {
+            _codeReadFailed.value = device != null
+            return null
+        }
         return exclusive("Reading fault codes") {
             // Services 03, 07 and 0A are three different lists, and a car can have codes
             // in one but not the others. Reading only 03 is why some scanners miss faults.
-            val stored = readDtcList(session, 0x03, DtcStatus.STORED)
+            val listed = readDtcList(session, 0x03, DtcStatus.STORED)
+            val status = readStatus(session)
+            // The connection was changed meanwhile, so this is about a car that isn't here.
+            if (elm !== session) return@exclusive null
+            // "None" has to be confirmed. A car that is asleep says nothing to everything, and
+            // that used to be shown as a clean bill of health.
+            val confirmedEmpty = status != null && status[0] and 0x7F == 0
+            val stored = listed?.takeIf { it.isNotEmpty() || confirmedEmpty }
             _codeReadFailed.value = stored == null
             // The read failed. Keep whatever was known before: replacing it with an empty
             // list showed a green tick for "no faults" when the truth was "no answer".
@@ -1366,7 +1441,9 @@ class ObdRepository(
             val pending = readDtcList(session, 0x07, DtcStatus.PENDING) ?: _dtcs.value?.pending.orEmpty()
             val permanent = readDtcList(session, 0x0A, DtcStatus.PERMANENT) ?: _dtcs.value?.permanent.orEmpty()
 
-            val readinessData = readStatus(session)?.let { Readiness.decode(it) }
+            if (elm !== session) return@exclusive null
+
+            val readinessData = status?.let { Readiness.decode(it) }
             readinessData?.let { _readiness.value = it }
 
             val snapshot = DtcSnapshot(
@@ -1388,7 +1465,10 @@ class ObdRepository(
             result = adapterLock.withLock { session.obd(mode, null, timeoutMs = Elm327.SLOW_TIMEOUT_MS) }
         }
         // Having nothing to say is the normal, healthy answer. Not being heard is not.
-        if (!result.isSuccess) return if (result.error in ANSWERED_NOTHING) emptyList() else null
+        // For the main list only a plain "nothing" counts; the other two are optional and
+        // older cars refuse them outright.
+        val nothing = if (mode == 0x03) setOf(ObdError.NO_DATA) else ANSWERED_NOTHING
+        if (!result.isSuccess) return if (result.error in nothing) emptyList() else null
 
         // Each message is decoded on its own rather than concatenating the bytes first:
         // every message carries its own padding, and on CAN its own leading count byte,
@@ -1418,20 +1498,30 @@ class ObdRepository(
         // runs they are gone from the ECU for good, and the history is then the only
         // record that this fault ever happened — which is the difference between "a new
         // fault" and "the same fault for the fourth time".
-        recordClearedCodes()
+        val erased = describeCodesToClear()
 
         return exclusive("Clearing codes") {
             val result = adapterLock.withLock {
                 session.obd(0x04, null, timeoutMs = Elm327.SLOW_TIMEOUT_MS)
             }
             if (!result.isSuccess && result.error != ObdError.NO_DATA) {
+                if (result.error == ObdError.NOT_CONNECTED || result.error == ObdError.TIMEOUT) {
+                    recordClear("Clear sent, result unknown", erased.second, happened = false)
+                }
                 return@exclusive ClearResult(false, "The car refused the clear request (${result.error}). Try again with the engine off and the ignition on.")
             }
 
-            _freezeFrame.value = null
-            _monitorTests.value = emptyList()
             delay(500)
             val after = refreshDtcs()
+            recordClear(
+                if (after == null) "Clear sent, result unknown" else erased.first,
+                erased.second,
+                happened = after != null,
+            )
+            if (after != null) {
+                _freezeFrame.value = null
+                _monitorTests.value = emptyList()
+            }
             refreshReadiness()
 
             if (after == null) {
@@ -1489,9 +1579,8 @@ class ObdRepository(
         _currentVehicle.value = garage.vehicle(vehicle.key)
     }
 
-    /** Writes the current codes and freeze frame to history before mode 04 erases them. */
-    private fun recordClearedCodes() {
-        val vehicle = _currentVehicle.value ?: return
+    /** The codes and freeze frame about to be erased, as a title and detail for the history. */
+    private fun describeCodesToClear(): Pair<String, String> {
         val snapshot = _dtcs.value
         val frame = _freezeFrame.value
 
@@ -1514,28 +1603,41 @@ class ObdRepository(
         }.trim()
 
         val count = snapshot?.total ?: 0
-        garage.record(
-            vehicle.key,
-            VehicleHistoryEvent(
-                timestamp = System.currentTimeMillis(),
-                type = EventType.CODES_CLEARED,
-                title = if (count == 0) "Codes cleared (none stored)"
-                        else "$count code${if (count == 1) "" else "s"} cleared",
-                detail = detail,
-            ),
-        )
+        val title = if (count == 0) "Codes cleared (none stored)"
+            else "$count code${if (count == 1) "" else "s"} cleared"
+        return title to detail
+    }
+
+    /** Files a clear only once it is known what became of it. */
+    private fun recordClear(title: String, detail: String, happened: Boolean) {
+        file(EventType.CODES_CLEARED, title, detail)
+        val vehicle = _currentVehicle.value ?: return
+        if (!happened) return
         // The car now has no codes, so the next read is a genuinely new observation.
         garage.updateLastCodes(vehicle.key, emptySet())
         _currentVehicle.value = garage.vehicle(vehicle.key)
     }
 
-    /** Called by the view model when a trip recording finishes. */
-    fun recordTrip(summary: String, detail: String) {
-        val vehicle = _currentVehicle.value ?: return
-        garage.record(
-            vehicle.key,
-            VehicleHistoryEvent(System.currentTimeMillis(), EventType.TRIP, summary, detail),
-        )
+    /** Ends a trip recording and files it, whichever button ended it. Null if none was running. */
+    fun finishTrip(): java.io.File? {
+        val stats = tripLogger.stats.value
+        val saved = tripLogger.stop() ?: return null
+        if (stats != null) {
+            val uk = java.util.Locale.UK
+            file(
+                EventType.TRIP,
+                "Trip recorded — %.1f km".format(uk, stats.distanceKm),
+                buildString {
+                    appendLine("Duration: ${stats.durationMs / 60000} min")
+                    appendLine("Distance: %.1f km".format(uk, stats.distanceKm))
+                    appendLine("Top speed: %.0f km/h".format(uk, stats.maxSpeed))
+                    appendLine("Max RPM: %.0f".format(uk, stats.maxRpm))
+                    appendLine("Max coolant: %.0f °C".format(uk, stats.maxCoolant))
+                    append("Log file: ${saved.name}")
+                },
+            )
+        }
+        return saved
     }
 
     // ---------------------------------------------------------------------------------
@@ -1588,6 +1690,7 @@ class ObdRepository(
                 } else {
                     result.data
                 }
+                if (payload.all { it == 0xFF } && pidId !in COUNTERS) continue
                 val readings = definition.decode(payload)
                 if (readings.isNotEmpty()) captured += definition to readings
             }
@@ -1695,6 +1798,7 @@ class ObdRepository(
                 fuelType = fuel,
                 supportedPids = _supportedPids.value,
             )
+            if (elm !== session) return@exclusive null
             _vehicleInfo.value = info
             return@exclusive info
         }
@@ -1796,6 +1900,11 @@ class ObdRepository(
 
         /** Counters that stop at their maximum, where full scale is a real answer. */
         private val COUNTERS = setOf(0x1F, 0x21, 0x30, 0x31, 0x4D, 0x4E)
+
+        private val TEMPERATURES = setOf(0x05, PID_INTAKE_AIR, 0x46, 0x5C)
+
+        /** A gap this long between one-second checks means the phone slept, not the car. */
+        private const val SLEPT_MS = 5_000L
 
         /** The car (or adapter) replied that there is nothing there, as against no reply. */
         private val ANSWERED_NOTHING = setOf(ObdError.NO_DATA, ObdError.BAD_RESPONSE, ObdError.UNKNOWN_COMMAND)

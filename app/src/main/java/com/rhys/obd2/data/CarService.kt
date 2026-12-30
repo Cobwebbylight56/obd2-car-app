@@ -333,8 +333,11 @@ class CarService(
 
     private suspend fun readNumber(session: Elm327, pid: Int): Int? {
         repeat(2) {
-            val result = session.obd(0x01, pid)
-            if (result.isSuccess && result.data.isNotEmpty()) return result.data.fold(0) { a, b -> a * 256 + b }
+            // The highest answer from any unit. A gearbox reporting nothing doesn't mean the
+            // engine isn't turning.
+            session.obdFromEveryUnit(0x01, pid)?.let { replies ->
+                return replies.maxOf { reply -> reply.fold(0) { a, b -> a * 256 + b } }
+            }
         }
         return null
     }

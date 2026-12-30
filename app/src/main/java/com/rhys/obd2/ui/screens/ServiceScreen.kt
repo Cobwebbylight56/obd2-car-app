@@ -56,6 +56,9 @@ fun ServiceScreen(viewModel: ObdViewModel, onBack: () -> Unit) {
     val battery by viewModel.service.battery.collectAsState()
     val connected = connection is ConnectionState.Connected
     val idle = connected && !scan.running && !battery.running
+    // Needs only the adapter. A car whose computer won't answer is often the one whose
+    // battery wants testing.
+    val adapterOpen = connected || (connection is ConnectionState.Failed && viewModel.repository.isConnected)
 
     var clearing by remember { mutableStateOf<CarModule?>(null) }
     var confirmBattery by remember { mutableStateOf(false) }
@@ -75,12 +78,18 @@ fun ServiceScreen(viewModel: ObdViewModel, onBack: () -> Unit) {
             }
         }
         if (!connected) {
-            item { ExplainerCard(tone = Tone.INFO, text = "Connect to the car to use these.") }
+            item {
+                ExplainerCard(
+                    tone = Tone.INFO,
+                    text = if (adapterOpen) "The car's computer isn't answering, but the battery test only needs the adapter."
+                    else "Connect to the car to use these.",
+                )
+            }
         }
         item {
             BatteryTestCard(
                 state = battery,
-                canStart = idle,
+                canStart = adapterOpen && !scan.running && !battery.running,
                 onStart = { confirmBattery = true },
                 onAnswer = { viewModel.service.answerDidItStart(it) },
                 onStop = { viewModel.service.cancel() },
@@ -152,7 +161,7 @@ internal fun BatteryTestCard(
     val finished = !state.running && state.stage == BatteryTest.Stage.DONE
     SectionCard(
         title = "Battery and charging",
-        subtitle = "Works on any car",
+        subtitle = "Works on any car the adapter can plug into",
         trailing = if (!finished) null else {
             {
                 val worst = state.findings.maxOf { it.verdict }

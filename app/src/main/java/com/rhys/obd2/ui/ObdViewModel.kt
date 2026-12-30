@@ -254,8 +254,12 @@ class ObdViewModel(application: Application) : AndroidViewModel(application) {
     // ---------------------------------------------------------------------------------
 
     fun refreshDtcs() = viewModelScope.launch {
-        if (repository.refreshDtcs() == null && repository.isConnected) {
-            _message.value = "The car didn't answer. That doesn't mean there are no faults, so try again."
+        if (repository.refreshDtcs() == null) {
+            _message.value = if (repository.isConnected) {
+                "The car didn't answer. That doesn't mean there are no faults, so try again."
+            } else {
+                "Not connected to the car right now."
+            }
             return@launch
         }
         repository.refreshFreezeFrame()
@@ -280,24 +284,8 @@ class ObdViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun stopLogging(): File? {
-        val stats = repository.tripLogger.stats.value
-        val file = repository.tripLogger.stop()
-        if (file != null) {
-            _message.value = "Saved ${file.name}"
-            stats?.let {
-                repository.recordTrip(
-                    summary = "Trip recorded — %.1f km".format(java.util.Locale.UK, it.distanceKm),
-                    detail = buildString {
-                        appendLine("Duration: ${it.durationMs / 60000} min")
-                        appendLine("Distance: %.1f km".format(java.util.Locale.UK, it.distanceKm))
-                        appendLine("Top speed: %.0f km/h".format(java.util.Locale.UK, it.maxSpeed))
-                        appendLine("Max RPM: %.0f".format(java.util.Locale.UK, it.maxRpm))
-                        appendLine("Max coolant: %.0f °C".format(java.util.Locale.UK, it.maxCoolant))
-                        append("Log file: ${file.name}")
-                    },
-                )
-            }
-        }
+        val file = repository.finishTrip()
+        if (file != null) _message.value = "Saved ${file.name}"
         return file
     }
 

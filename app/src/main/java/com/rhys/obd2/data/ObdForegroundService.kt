@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import com.rhys.obd2.MainActivity
 import com.rhys.obd2.Obd2App
 import com.rhys.obd2.R
@@ -33,10 +34,34 @@ class ObdForegroundService : Service() {
         }
         // Refused if a permission it relies on isn't granted. Carrying on without it beats
         // crashing; the app then only runs while it's on screen, as it did before.
-        runCatching { startForeground(NOTIFICATION_ID, buildNotification()) }.onFailure { stopSelf() }
+        runCatching { startForeground(NOTIFICATION_ID, buildNotification()) }
+            .onSuccess { running = true; stayAwake() }
+            .onFailure { stopSelf() }
         // Not restarted by Android on its own: there would be no connection behind it.
         return START_NOT_STICKY
     }
+
+    /**
+     * Keeps the processor going with the screen off.
+     *
+     * Staying in memory is not enough: the phone still sleeps, and the readings stop until
+     * it is next picked up. Time-limited, so a forgotten connection can't flatten it.
+     */
+    private fun stayAwake() {
+        if (wakeLock?.isHeld == true) return
+        wakeLock = (getSystemService(Context.POWER_SERVICE) as PowerManager)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "OpenOBD:connected")
+            .apply { acquire(MAX_AWAKE_MS) }
+    }
+
+    override fun onDestroy() {
+        running = false
+        runCatching { wakeLock?.takeIf { it.isHeld }?.release() }
+        wakeLock = null
+        super.onDestroy()
+    }
+
+    private var wakeLock: PowerManager.WakeLock? = null
 
     /** Swiped away. Unless a trip is being recorded, that means finished with the car. */
     override fun onTaskRemoved(rootIntent: Intent?) {
@@ -45,7 +70,7 @@ class ObdForegroundService : Service() {
 
     private fun letGo() {
         val repository = (application as Obd2App).repository
-        repository.tripLogger.stop()
+        repository.finishTrip()
         repository.disconnect()
         stopSelf()
     }
@@ -105,13 +130,17 @@ class ObdForegroundService : Service() {
         private const val NOTIFICATION_ID = 4711
         const val ACTION_STOP = "com.rhys.obd2.DISCONNECT"
 
+        private const val MAX_AWAKE_MS = 6 * 60 * 60_000L
+
+        @Volatile
+        var running = false
+            private set
+
         fun start(context: Context) {
-            val intent = Intent(context, ObdForegroundService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
+            // The plain call, which Android allows while the app is on screen. The other one
+            // crashes the app if the connection happens to drop in the moment before the
+            // notification is up.
+            context.startService(Intent(context, ObdForegroundService::class.java))
         }
 
         fun stop(context: Context) {

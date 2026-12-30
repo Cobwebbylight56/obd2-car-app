@@ -160,7 +160,8 @@ class Elm327(
     fun stop() {
         collectorJob?.cancel()
         collectorJob = null
-        pending?.complete("")
+        // Not an empty reply. "The link closed" and "nothing to report" must never look alike.
+        pending?.completeExceptionally(ObdConnectionException("The connection was closed"))
         pending = null
         synchronized(buffer) { buffer.setLength(0) }
     }
@@ -455,7 +456,11 @@ class Elm327(
     suspend fun obdFromEveryUnit(mode: Int, pid: Int): List<IntArray>? {
         val result = obd(mode, pid, timeoutMs = SLOW_TIMEOUT_MS)
         if (!result.isSuccess) return null
+        // A unit that answers in nothing but FF is saying it doesn't have this. Joined in with
+        // the others it would switch every light on and claim every reading exists.
         return ObdParser.parsePerEcu(result.raw, mode, pid).ifEmpty { listOf(result.data) }
+            .filterNot { reply -> reply.isEmpty() || reply.all { it == 0xFF } }
+            .ifEmpty { null }
     }
 
     // -----------------------------------------------------------------------------------

@@ -35,15 +35,26 @@ class Obd2App : Application() {
         // Android may only be asked for this while the app is on screen, which it is at the
         // moment a connection is made. A refusal is survivable, so it is only ignored.
         scope.launch {
-            combine(repository.connectionState, repository.link) { connection, link ->
-                connection is ConnectionState.Connected && connection.kind != AdapterKind.DEMO &&
-                    link !is LinkState.Lost
-            }.distinctUntilChanged().collect { connected ->
-                runCatching {
-                    if (connected) ObdForegroundService.start(this@Obd2App)
-                    else ObdForegroundService.stop(this@Obd2App)
-                }
-            }
+            combine(repository.connectionState, repository.link, ::wantsService)
+                .distinctUntilChanged()
+                .collect { matchService(it) }
+        }
+    }
+
+    /** Called when the app comes on screen, in case Android refused the service earlier. */
+    fun onVisible() {
+        repository.onAppVisible()
+        if (!ObdForegroundService.running) {
+            matchService(wantsService(repository.connectionState.value, repository.link.value))
+        }
+    }
+
+    private fun wantsService(connection: ConnectionState, link: LinkState): Boolean =
+        connection is ConnectionState.Connected && connection.kind != AdapterKind.DEMO && link !is LinkState.Lost
+
+    private fun matchService(wanted: Boolean) {
+        runCatching {
+            if (wanted) ObdForegroundService.start(this) else ObdForegroundService.stop(this)
         }
     }
 }

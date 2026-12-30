@@ -22,6 +22,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <!-- Lets the service run for a Wi-Fi adapter, where no Bluetooth permission is held -->
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+    <!-- Keeps readings coming with the screen off, only while connected -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
