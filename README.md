@@ -241,8 +241,14 @@ The pieces worth knowing about:
 - **`ObdParser`** normalises every response shape — spaces on or off, headers on or off,
   ISO-TP multi-frame, multiple ECUs answering at once — into one hex string, then finds
   the expected service marker in it.
-- **`ObdRepository`** is application-scoped and holds one mutex over the adapter, so the
-  dashboard's polling loop and a one-off code read can't corrupt each other's traffic.
+- **`ObdRepository`** is application-scoped. It connects, polls and reconnects, and is the
+  one way in for the screens. The rest of its work is split between:
+  - **`AdapterAccess`** holds one mutex over the adapter, so the polling loop and a one-off
+    code read can't corrupt each other's traffic.
+  - **`CarReadings`** judges each answer: whether to believe it, whether it is out of range,
+    and the load estimate. It never talks to the car, so it can be tested without one.
+  - **`CarRecords`** reads fault codes, self-tests and the car's identity.
+  - **`CurrentCar`** knows whose history to write in.
 
 ### Tests
 

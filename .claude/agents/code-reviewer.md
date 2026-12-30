@@ -14,7 +14,8 @@ correctness, honest readings, staying connected, and tests. Never style.
 
 - Source: `app/src/main/java/com/rhys/obd2`: `transport/` (Bluetooth, Wi-Fi, demo),
   `elm/` (ELM327 driver and parser), `obd/` (PIDs, codes), `data/` (`ObdRepository` owns
-  the connection and polling; diagnostics; per-car history files), `ui/` (Compose).
+  the connection and polling, `AdapterAccess` the lock, `CarReadings` judges answers,
+  `CarRecords` reads codes and identity; per-car history files), `ui/` (Compose).
 - Tests: `app/src/test/java/com/rhys/obd2`, plain JUnit. The build only runs in CI.
 - The main car is a 2003 Land Rover Freelander Td4: pre-CAN, slow bus, several control
   units answering one request, unreliable adapter. The other cars are unknown.

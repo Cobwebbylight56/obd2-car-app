@@ -2,7 +2,7 @@ package com.rhys.obd2
 
 import com.rhys.obd2.data.BatteryTest
 import com.rhys.obd2.data.LoadEstimator
-import com.rhys.obd2.data.ObdRepository
+import com.rhys.obd2.data.CarReadings
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -89,7 +89,7 @@ class LoadAndVoltageTest {
     // -----------------------------------------------------------------------------------
 
     private fun implausible(percent: Double, rpm: Double?, speed: Double?): Boolean =
-        ObdRepository.isParkedIdle(rpm, speed) && percent >= ObdRepository.IMPLAUSIBLE_LOAD_PERCENT
+        CarReadings.isParkedIdle(rpm, speed) && percent >= CarReadings.IMPLAUSIBLE_LOAD_PERCENT
 
     @Test
     fun `the Freelander's reading is recognised as impossible`() {

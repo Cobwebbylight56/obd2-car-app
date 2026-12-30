@@ -10,8 +10,11 @@ Flow. No dependency injection, no database, no network.
 
 - Pure logic goes in `obd/`, `elm/` or `data/` with no Android imports, and gets a plain
   JUnit test that calls it. Never copy the logic into the test.
-- `ObdRepository` is the only thing that talks to the adapter. One request at a time
-  through `adapterLock`; anything longer than one request goes in `exclusive(...)`.
+- Everything that talks to the adapter goes through `AdapterAccess`. One request at a time
+  through `turn { }`; anything longer than one request goes in `exclusive(...)`.
+- `ObdRepository` connects, polls and reconnects, and is what screens use. Judging a reading
+  belongs in `CarReadings`, which never talks to the car; reading codes, self-tests or
+  identity belongs in `CarRecords`; writing to a car's history goes through `CurrentCar`.
 - Any adapter setting you change is restored in a `finally` that survives cancellation.
 - Screens take a `Tone`, never a `Color`; spacing from `Space`; reuse `SectionCard`,
   `ExplainerCard`, `StatusPill`. New components get a `Gallery.kt` entry.
